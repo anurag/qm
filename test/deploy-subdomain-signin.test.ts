@@ -199,7 +199,16 @@ test("subdomain ingress: portal sign-in admits the owner, denies strangers, boun
   let upstreamCookie: string | undefined = "unset";
   let upstreamIdentity: string | undefined = "unset";
   let upstreamUrl = "";
+  let endpointChecks = 0;
+  let suspended = false;
+  const previewAttempts: string[] = [];
   const upstream = createHttpServer((req, res) => {
+    if (req.url === "/preview-test") {
+      previewAttempts.push(req.method!);
+      if (suspended) return res.writeHead(503).end("Sandbox is suspended");
+    }
+    if (req.url === "/preview-own-error")
+      return res.writeHead(503, { "x-qm-render-app-response": "1" }).end("The app is busy");
     upstreamCookie = req.headers.cookie as string | undefined;
     upstreamIdentity = req.headers[PORTAL_IDENTITY_HEADER] as string | undefined;
     upstreamUrl = req.url ?? "";
@@ -221,6 +230,11 @@ test("subdomain ingress: portal sign-in admits the owner, denies strangers, boun
     provider: {
       profile: { managedScaleToZero: false },
       apply: async () => ({ host: "127.0.0.1", port: upstreamPort }),
+      async resolveEndpoint(deployment, _version, refresh) {
+        endpointChecks++;
+        if (deployment.preview && refresh) suspended = false;
+        return { host: "127.0.0.1", port: upstreamPort };
+      },
       destroy: async () => {},
     },
     auditLog,
@@ -241,6 +255,16 @@ test("subdomain ingress: portal sign-in admits the owner, denies strangers, boun
     files: [],
     name: "mysite",
   });
+  const preview = await deployStore.create({
+    ownerScopeId: personalScope("alice@example.com"),
+    createdBy: "alice@example.com",
+    entrypoint: "x",
+    snapshotDir: mkdtempSync(join(tmpdir(), "signin-preview-")),
+    name: "my-preview",
+    preview: true,
+  });
+  await deployStore.setEndpoint(preview.id, { host: "127.0.0.1", port: upstreamPort });
+  await deployStore.setStatus(preview.id, "running");
   const deliveries: { destination: unknown; text: string; idempotencyKey: string }[] = [];
   (app as unknown as Record<string, unknown>).enqueueDelivery = async (input: (typeof deliveries)[number]) => {
     deliveries.push(input);
@@ -258,6 +282,27 @@ test("subdomain ingress: portal sign-in admits the owner, denies strangers, boun
   const host = "mysite.apps.example.com";
 
   try {
+    const helper = "/__claw__/preview-websocket.js";
+    const previewHost = "my-preview.apps.example.com";
+    assert.equal((await httpGet(port, helper, { Host: previewHost })).status, 401);
+    const ownerHelper = await httpGet(port, helper, {
+      Host: previewHost,
+      Cookie: `portal_session=${mintPortalSession("alice@example.com")}`,
+    });
+    assert.equal(ownerHelper.status, 200);
+    assert.match(ownerHelper.body, /export function connectPreviewWebSocket/);
+    assert.equal(endpointChecks, 0, "loading the helper does not resolve the preview runtime");
+    const previewHeaders = { Host: previewHost, Cookie: `portal_session=${mintPortalSession("alice@example.com")}` };
+    suspended = true;
+    assert.equal((await httpGet(port, "/preview-test", previewHeaders)).body, "UPSTREAM OK");
+    assert.deepEqual(previewAttempts, ["GET", "GET"]);
+    suspended = true;
+    assert.equal((await httpPost(port, "/preview-test", previewHeaders)).body, "UPSTREAM OK");
+    assert.deepEqual(previewAttempts, ["GET", "GET", "POST"]);
+    const appError = await httpGet(port, "/preview-own-error", { ...previewHeaders, Accept: "text/html" });
+    assert.equal(appError.status, 503);
+    assert.equal(appError.body, "The app is busy");
+    assert.equal(appError.headers["x-qm-render-app-response"], undefined);
     const browser = await httpGet(port, "/consultants?x=1", { Host: host, Accept: "text/html,*/*" });
     assert.equal(browser.status, 302, "signed-out browser is bounced to sign-in");
     assert.equal(

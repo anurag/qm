@@ -1,24 +1,38 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { SandboxImageNotFoundError } from "@renderinc/sdk";
 import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
 import type { DurableMap } from "../persistence/durable-map.ts";
 import type { RenderPreviewClient } from "../sandbox/render-client.ts";
 import { RENDER_SANDBOX_TTL_SEC } from "../sandbox/render-limits.ts";
 import { makeTar } from "../sandbox/tar.ts";
 import { sleep } from "../util/async.ts";
-import { swallow } from "../util/errors.ts";
+import { execFailure } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
 import { PreviewUnavailableError, type DeployProvider } from "./deploy-provider.ts";
 import type { DeployEndpoint, PublishedApp } from "./deploy-store.ts";
 import { probeRenderApp, renderAppEndpoint, type StoredRenderDeploy } from "./render-deploy-provider.ts";
-import { APP_LOG_PATH, appEnv, appLogs, appReporter, bundleEntries, extractBundle } from "./shared-deploy-provider.ts";
+import {
+  APP_LOG_PATH,
+  appEnv,
+  appLogs,
+  appReporter,
+  bundleEntries,
+  recentAppChecks,
+} from "./shared-deploy-provider.ts";
 
 const PORT = 80;
 const ROOT = "/opt/qm-preview";
 const MANIFEST = `${ROOT}/app.json`;
-const ARCHIVE = "/tmp/qm-preview.tar";
 const START_TIMEOUT_MS = 90_000;
 const runner = new URL("../../deploy/render-runner/", import.meta.url);
+const recent = recentAppChecks();
+
+export function invalidateRenderPreview(host: string, status?: number): boolean {
+  if (status !== undefined && status !== 502 && status !== 503 && status !== 504) return false;
+  recent.delete(host);
+  return true;
+}
 
 function readinessNonce(token: string): string {
   return createHmac("sha256", token).update("qm-preview-readiness").digest("base64url");
@@ -36,6 +50,24 @@ export function withRenderPreviews(
   const lock = <T>(app: PublishedApp, fn: () => Promise<T>) => advisoryLock.withLock(`render-preview:${app.id}`, fn);
   const previewChecks = new Map<string, Promise<DeployEndpoint | null>>();
   const save = (record: StoredRenderDeploy) => store.put(record.deploymentId, record);
+  let imageImport: Promise<string> | undefined;
+
+  function runnerImage(): Promise<string> {
+    return (imageImport ??= readFile(new URL("Dockerfile", runner), "utf8")
+      .then((dockerfile) => {
+        const prefix = "ARG APP_RUNTIME_IMAGE=";
+        const image = dockerfile
+          .split("\n")
+          .find((line) => line.startsWith(prefix))
+          ?.slice(prefix.length);
+        if (!image?.includes("@sha256:")) throw new Error("Render app runner needs a pinned OCI image");
+        return client.previewImage(image, "qm-render-app-runtime");
+      })
+      .catch((error: unknown) => {
+        imageImport = undefined;
+        throw error;
+      }));
+  }
 
   async function readinessFailure(address: DeployEndpoint, token: string): Promise<Error | null> {
     try {
@@ -83,12 +115,15 @@ export function withRenderPreviews(
       const old = await store.get(app.id);
       const token = old?.token ?? randomBytes(32).toString("base64url");
       const row: StoredRenderDeploy = { deploymentId: app.id, token, appRegion: "oregon", suspended: false };
-      const [start, sqlite, source] = await Promise.all([
+      const [image, prepare, start, sqlite, source] = await Promise.all([
+        runnerImage(),
+        readFile(new URL("prepare.sh", runner)),
         readFile(new URL("start.mjs", runner)),
         readFile(new URL("sqlite.mjs", runner)),
         bundleEntries(version.snapshotDir),
       ]);
       const archive = await makeTar([
+        { path: "prepare.sh", data: prepare },
         { path: "start.mjs", data: start },
         { path: "sqlite.mjs", data: sqlite },
         {
@@ -99,6 +134,7 @@ export function withRenderPreviews(
               entrypoint: version.entrypoint,
               runtimeEnv: appEnv(version.env),
               readinessNonce: readinessNonce(token),
+              gatewayToken: token,
             }),
           ),
         },
@@ -107,58 +143,71 @@ export function withRenderPreviews(
       if (old?.sandboxId) await client.terminate(old.sandboxId);
       else for (const untracked of await client.listLive(name(app))) await client.terminate(untracked.id);
       await save(row);
-      const sandbox = await client.create({
-        name: name(app),
-        lifetimeSec: RENDER_SANDBOX_TTL_SEC,
-        plan: "1c-2g",
-        idleTimeoutSeconds: 900,
-        exposePort: PORT,
-        onCreated: (sandboxId) => save({ ...row, sandboxId }),
+      const create = (image: string) =>
+        client.create({
+          name: name(app),
+          image,
+          lifetimeSec: RENDER_SANDBOX_TTL_SEC,
+          plan: "1c-2g",
+          idleTimeoutSeconds: 900,
+          exposePort: PORT,
+          onCreated: (sandboxId) => save({ ...row, sandboxId }),
+        });
+      const sandbox = await create(image).catch(async (error: unknown) => {
+        if (!(error instanceof SandboxImageNotFoundError)) throw error;
+        imageImport = undefined;
+        return create(await runnerImage());
       });
+      const address = await client
+        .publicUrl(sandbox.id, PORT)
+        .then((url) => addressOf(url, token))
+        .catch(async (error: unknown) => {
+          await client.terminate(sandbox.id).catch((cleanup: unknown) => {
+            throw new AggregateError([error, cleanup], "Render preview ingress and cleanup failed");
+          });
+          throw error;
+        });
       try {
-        const [url] = await Promise.all([
-          client.publicUrl(sandbox.id, PORT),
-          client.writeFileBytes(sandbox.id, ARCHIVE, archive),
-        ]);
-        const address = addressOf(url, token);
+        await client.writeBundle(sandbox.id, ROOT, archive);
         const expression = `import(${JSON.stringify(`${ROOT}/start.mjs`)}).then(({runRenderApp}) => runRenderApp(${JSON.stringify(
           {
             preview: true,
             manifestPath: MANIFEST,
             appDir: `${ROOT}/app`,
-            dataDir: "/tmp/qm-preview-data",
             gatewayPort: PORT,
           },
         )})).then(code => { process.exitCode = code; })`;
         const command = [
           "set -e",
-          `install -d -m 0711 ${ROOT} ${ROOT}/app`,
+          `mkdir -p ${ROOT}/app`,
+          `chmod 0711 ${ROOT} ${ROOT}/app`,
           `echo 1024 > /proc/sys/net/ipv4/ip_unprivileged_port_start`,
-          `( ${extractBundle(ARCHIVE, ROOT)} )`,
           `chmod 0600 ${MANIFEST}`,
-          `QM_RENDER_APP_TOKEN=${shq(token)} nohup setsid node -e ${shq(expression)} </dev/null >${shq(APP_LOG_PATH)} 2>&1 &`,
-          "echo started",
+          "umask 077",
+          `sh ${ROOT}/prepare.sh >${shq(APP_LOG_PATH)} 2>&1`,
+          "umask 022",
+          `nohup setsid node -e ${shq(expression)} </dev/null >>${shq(APP_LOG_PATH)} 2>&1 &`,
         ].join("\n");
-        const started = await client.runScript(sandbox.id, command, 30);
-        if (started.exitCode !== 0) throw new Error(`Render preview could not start: ${started.stderr}`);
-        await waitReady(address, token).catch(async (error: unknown) => {
-          const logs = await client
-            .runScript(sandbox.id, `tail -c 4000 ${shq(APP_LOG_PATH)}`, 5)
-            .catch((logError: unknown) => {
-              throw new AggregateError([error, logError], "Render preview startup and log retrieval failed");
-            });
-          if (!logs.stdout && !logs.stderr) throw error;
-          const reported = appReporter(undefined, app, version.env)("app_start_failed", logs.stdout || logs.stderr);
-          throw new Error(reported.message, { cause: error });
-        });
-        await save({ ...row, sandboxId: sandbox.id, host: address.host, liveVersion: version.version });
-        return address;
+        const started = await client.execCommand(sandbox.id, command);
+        if (started.exitCode !== 0) throw execFailure("Render preview launch", { ...started, code: started.exitCode });
+        await waitReady(address, token);
       } catch (error) {
-        await client
-          .terminate(sandbox.id)
-          .catch((cleanupError: unknown) => swallow("render preview cleanup", cleanupError));
-        throw error;
+        const detail = `Render preview did not start. If created, ${APP_LOG_PATH} remains in sandbox ${sandbox.id} until the sandbox terminates. The app logs action can show up to its last 2,000 lines, and a Render workspace operator can download the complete file.`;
+        const logs = await client
+          .execCommand(sandbox.id, `tail -c 4000 ${shq(APP_LOG_PATH)}`)
+          .catch((logError: unknown) => {
+            throw new AggregateError([error, logError], detail);
+          });
+        const report = appReporter(
+          undefined,
+          app,
+          version.env,
+        )("app_start_failed", `${detail}\nStartup log (last 4,000 bytes):\n${logs.stdout || logs.stderr || "(none)"}`);
+        throw new Error(report.message, { cause: error });
       }
+      await save({ ...row, sandboxId: sandbox.id, host: address.host, liveVersion: version.version });
+      recent.set(address.host, true);
+      return address;
     });
 
   function previewAddress(record: StoredRenderDeploy | null) {
@@ -203,13 +252,19 @@ export function withRenderPreviews(
     ...published,
     profile: { ...published.profile, previews: true },
     apply: (app, version) => (app.preview ? applyPreview : published.apply)(app, version),
-    async resolveEndpoint(app, version) {
+    async resolveEndpoint(app, version, refresh) {
       if (!app.preview) return (await published.resolveEndpoint?.(app, version)) ?? null;
       const current = previewAddress(await store.get(app.id));
       if (!current) return null;
+      if (!refresh && recent.has(current.address.host)) return current.address;
+      if (refresh) invalidateRenderPreview(current.address.host);
       const inFlight = previewChecks.get(current.sandboxId);
       if (inFlight) return inFlight;
       const check = resolvePreview(app, current)
+        .then((address) => {
+          if (address) recent.set(address.host, true);
+          return address;
+        })
         .catch((error: unknown) => {
           throw new PreviewUnavailableError(`Render preview ${current.sandboxId} is unavailable`, { cause: error });
         })

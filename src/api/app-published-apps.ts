@@ -233,7 +233,7 @@ export function createAppMethods(
       const publishedApp = await deps.deploy.getApp(id);
       if (!publishedApp) return { status: "not_found" };
       if (!(await principalCanReadApp(publishedApp, principalId))) return { status: "denied" };
-      return deps.deploy.reachApp(id, principalId, { bypassAcl: true });
+      return deps.deploy.reachApp(id, principalId, { ...opts, bypassAcl: true });
     },
     async appLogsFor(
       id,

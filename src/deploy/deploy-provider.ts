@@ -24,7 +24,7 @@ export interface DeployProvider {
   liveEdit?(d: PublishedApp, version: AppVersion, edit: DeployLiveEdit): Promise<boolean>;
   destroy(d: PublishedApp): Promise<void>;
   setAlwaysOn?(d: PublishedApp, alwaysOn: boolean): Promise<void>;
-  resolveEndpoint?(d: PublishedApp, version: AppVersion): Promise<DeployEndpoint | null>;
+  resolveEndpoint?(d: PublishedApp, version: AppVersion, refresh?: boolean): Promise<DeployEndpoint | null>;
   rotationDue?(d: PublishedApp): Promise<boolean>;
   park?(d: PublishedApp): Promise<void>;
   logs?(d: PublishedApp, opts: { tailLines: number }): Promise<string | null>;

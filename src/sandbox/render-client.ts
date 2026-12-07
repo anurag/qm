@@ -20,6 +20,7 @@ const SUBMIT_TIMEOUT_MS = 60_000;
 const TRANSFER_TIMEOUT_MS = 300_000;
 const CLEANUP_TIMEOUT_MS = 5_000;
 const CHECKPOINT_SETTLE_MS = 180_000;
+const IMAGE_IMPORT_LIMIT_MS = 30 * 60_000;
 const SANDBOX_START_MS = 180_000;
 const START_POLL_INTERVAL_MS = 500;
 const STALE_SCRIPT_MINUTES = 5;
@@ -101,6 +102,9 @@ export interface SdkRenderClientOptions {
 }
 
 export interface RenderPreviewClient extends RenderClient {
+  previewImage(source: string, name: string): Promise<string>;
+  execCommand(sandboxId: string, command: string): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  writeBundle(sandboxId: string, destination: string, archive: Uint8Array): Promise<void>;
   publicUrl(sandboxId: string, port: number): Promise<string>;
   wake(sandboxId: string): Promise<void>;
 }
@@ -147,8 +151,33 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPrevi
       if (!isMissing(error)) throw error;
     }
   };
-  const exec = (sandboxId: string, command: string, signal: AbortSignal) =>
-    withAbort(() => api.exec(sandboxId, command, undefined, signal).result(), signal);
+  const exec = (sandboxId: string, command: string, signal?: AbortSignal) => {
+    const result = () => api.exec(sandboxId, command, undefined, signal).result();
+    return signal ? withAbort(result, signal) : result();
+  };
+  const importImage = async (source: string, name: string) => {
+    const groups = () =>
+      retryOperation(() => api.listGroups(), "idempotent", { ...sdkErrors, timeoutMs: CONTROL_TIMEOUT_MS });
+    let listed = await groups();
+    if (!listed.length) {
+      await retryOperation(
+        () =>
+          api.createGroup({ name: "qm" }).catch((error: unknown) => {
+            if (!(error instanceof ClientError && error.statusCode === 409)) throw error;
+          }),
+        "idempotent",
+        { ...sdkErrors, timeoutMs: CONTROL_TIMEOUT_MS },
+      );
+      listed = await groups();
+    }
+    const sandboxGroupId = listed.find((entry) => entry.sandboxGroup.isDefault)?.sandboxGroup.id;
+    if (!sandboxGroupId)
+      throw new Error("Render workspace has no default sandbox group; set one in the Render dashboard");
+    return retryOperation(() => api.images.import({ sandboxGroupId, name, source }), "idempotent", {
+      ...sdkErrors,
+      timeoutMs: SUBMIT_TIMEOUT_MS,
+    });
+  };
   const getSnapshot = async (snapshot: RenderSnapshot): Promise<RenderSnapshot> =>
     normalizeSnapshot(
       await retryOperation(
@@ -285,33 +314,27 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPrevi
       }
     },
     async importImage(source, name) {
-      const groups = () =>
-        retryOperation(() => api.listGroups(), "idempotent", { ...sdkErrors, timeoutMs: CONTROL_TIMEOUT_MS });
-      let listed = await groups();
-      if (!listed.length) {
-        await retryOperation(
-          () =>
-            api.createGroup({ name: "qm" }).catch((error: unknown) => {
-              if (!(error instanceof ClientError && error.statusCode === 409)) throw error;
-            }),
-          "idempotent",
-          { ...sdkErrors, timeoutMs: CONTROL_TIMEOUT_MS },
-        );
-        listed = await groups();
-      }
-      const sandboxGroupId = listed.find((entry) => entry.sandboxGroup.isDefault)?.sandboxGroup.id;
-      if (!sandboxGroupId)
-        throw new Error("Render workspace has no default sandbox group; set one in the Render dashboard");
-      const image = await retryOperation(() => api.images.import({ sandboxGroupId, name, source }), "idempotent", {
-        ...sdkErrors,
-        timeoutMs: SUBMIT_TIMEOUT_MS,
-      });
+      const image = await importImage(source, name);
       return {
         id: image.id,
         status: image.status,
         sourceDigest: image.sourceDigest,
         ...(image.failureReason ? { failureReason: image.failureReason } : {}),
       };
+    },
+    async previewImage(source, name) {
+      const image = await importImage(source, name);
+      if (image.status === "succeeded") return image.id;
+      return (
+        await api.images.waitUntilReady(
+          { sandboxGroupId: image.sandboxGroupId, imageId: image.id },
+          { timeoutMs: IMAGE_IMPORT_LIMIT_MS },
+        )
+      ).id;
+    },
+    execCommand: exec,
+    async writeBundle(sandboxId, destination, archive) {
+      await api.upload(sandboxId, destination, archive, undefined, { contentType: "application/x-tar" });
     },
     get,
     async publicUrl(sandboxId, port) {

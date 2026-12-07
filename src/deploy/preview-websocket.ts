@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 import type { RelayTarget, UpgradeTarget } from "../../plugins/chassis/src/websocket-relay.ts";
 import { sendJson } from "../api/http.ts";
-import { swallow } from "../util/errors.ts";
+import { reportFailure } from "../util/errors.ts";
 
 const HEARTBEAT_MS = 10_000;
 const protocols = new WeakMap<IncomingMessage, string>();
@@ -52,6 +52,7 @@ export function relayPreviewWebSocket(
   res: ServerResponse,
   client: UpgradeTarget,
   to: RelayTarget,
+  onFailure: (status?: number) => void = () => {},
 ): void {
   const headers = Object.fromEntries(
     Object.entries(to.headers).filter(
@@ -66,37 +67,52 @@ export function relayPreviewWebSocket(
   let upstream: WebSocket;
   try {
     upstream = new WebSocket(url, offered, { headers, handshakeTimeout: to.timeoutMs, perMessageDeflate: false });
-  } catch {
+  } catch (error) {
+    reportFailure("preview WebSocket handshake", error, to.hostname);
     sendJson(res, 400, { error: "invalid_websocket" });
     return;
   }
   const abort = () => upstream.terminate();
   client.socket.once("close", abort);
+  let opened = false;
+  let rejected = false;
   upstream.on("unexpected-response", (_request, response) => {
+    rejected = true;
+    const status = response.statusCode ?? 502;
+    if (response.headers["x-qm-render-app-response"] !== "1") onFailure(status);
+    reportFailure("preview WebSocket rejected", new Error(`Upstream returned HTTP ${status}`), to.hostname);
+    response.on("error", (error) => reportFailure("preview WebSocket rejection response", error, to.hostname));
     response.resume();
-    if (!res.destroyed) sendJson(res, response.statusCode ?? 502, { error: "preview_websocket_rejected" });
+    if (!res.destroyed) sendJson(res, status, { error: "preview_websocket_rejected" });
     abort();
   });
   upstream.on("error", (error) => {
-    if (res.destroyed || res.writableEnded) return;
-    swallow("preview WebSocket", error);
-    if (upstream.readyState !== WebSocket.OPEN && !protocols.has(req)) {
+    if (opened || rejected || client.socket.destroyed) return;
+    onFailure();
+    reportFailure("preview WebSocket upstream handshake", error, to.hostname);
+    if (!res.destroyed && !res.writableEnded) {
       sendJson(res, 502, { error: "bad_gateway", message: "preview WebSocket unavailable" });
     }
   });
   upstream.once("open", () => {
     if (client.socket.destroyed) return abort();
+    opened = true;
     protocols.set(req, upstream.protocol);
     server.handleUpgrade(req, client.socket, client.head, (browser) => {
       let pong = true;
-      const closeStale = () => {
+      const closeStale = (error: Error) => {
+        reportFailure("preview WebSocket relay", error, to.hostname);
+        onFailure();
         browser.close(1012, "Preview reconnect");
         upstream.terminate();
       };
       const timer = setInterval(() => {
-        if (upstream.readyState !== WebSocket.OPEN || !pong) return closeStale();
+        if (upstream.readyState !== WebSocket.OPEN || !pong)
+          return closeStale(new Error("Upstream WebSocket did not answer its heartbeat"));
         pong = false;
-        upstream.ping();
+        upstream.ping((error?: Error) => {
+          if (error) closeStale(error);
+        });
       }, HEARTBEAT_MS).unref();
       upstream.on("pong", () => {
         pong = true;
@@ -109,7 +125,7 @@ export function relayPreviewWebSocket(
           if (destination.readyState !== WebSocket.OPEN) return;
           source.pause();
           destination.send(data, { binary }, (error) => {
-            if (error) closeStale();
+            if (error) closeStale(error);
             else source.resume();
           });
         });
@@ -121,8 +137,10 @@ export function relayPreviewWebSocket(
       });
       upstream.once("close", (code, reason) => {
         clearInterval(timer);
-        if (code === 1006) browser.close(1012, "Preview reconnect");
-        else if (code === 1005) browser.close();
+        if (code === 1006) {
+          if (browser.readyState === WebSocket.OPEN)
+            closeStale(new Error(`Upstream WebSocket closed abnormally (${code})`));
+        } else if (code === 1005) browser.close();
         else browser.close(code, reason);
       });
     });

@@ -1597,7 +1597,13 @@ export function createSessionMethods(
       }
       const d = await deps.deploy.getApp(idOrName);
       return d
-        ? { id: d.id, ownerScopeId: d.ownerScopeId, createdBy: d.createdBy, grantRef: encodeRef(deployRef(d.id)) }
+        ? {
+            id: d.id,
+            ownerScopeId: d.ownerScopeId,
+            createdBy: d.createdBy,
+            grantRef: encodeRef(deployRef(d.id)),
+            ...(d.preview ? { preview: true } : {}),
+          }
         : null;
     },
 

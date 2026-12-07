@@ -124,6 +124,7 @@ export type SigningAppActor = AppActor & { signOff: (summary: string) => Promise
 
 export interface ReachOptions {
   bypassAcl?: boolean;
+  runtime?: "skip" | "refresh";
 }
 
 export interface DeployService {
@@ -437,11 +438,11 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     ).map((f) => ({ path: f.path, data: bytes(f.data) })),
   });
 
-  const liveEndpoint = async (d: PublishedApp): Promise<DeployEndpoint | null> => {
+  const liveEndpoint = async (d: PublishedApp, refresh?: boolean): Promise<DeployEndpoint | null> => {
     if (!deps.provider.resolveEndpoint || d.endpoint == null) return d.endpoint;
     const version = currentVersionOf(d);
     if (!version) return d.endpoint;
-    const resolved = await deps.provider.resolveEndpoint(d, version);
+    const resolved = await deps.provider.resolveEndpoint(d, version, refresh);
     if (resolved) {
       if (!endpointsEqual(resolved, d.endpoint)) await deps.deployStore.setEndpoint(d.id, resolved);
       return resolved;
@@ -450,7 +451,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       const cur = await deps.deployStore.get(d.id);
       if (cur?.status !== "running") return null;
       const v = currentVersionOf(cur) ?? version;
-      const again = await deps.provider.resolveEndpoint!(cur, v);
+      const again = await deps.provider.resolveEndpoint!(cur, v, refresh);
       if (again) {
         if (!endpointsEqual(again, cur.endpoint)) await deps.deployStore.setEndpoint(cur.id, again);
         return again;
@@ -901,7 +902,8 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
       if (!d || d.status !== "running" || d.endpoint == null) return { status: "not_found" };
       if (!opts.bypassAcl && !(await reachAllowed(d, principalId))) return { status: "denied" };
-      const endpoint = await liveEndpoint(d).catch((error: unknown) => {
+      if (opts.runtime === "skip") return { status: "ok", id: d.id, endpoint: d.endpoint };
+      const endpoint = await liveEndpoint(d, opts.runtime === "refresh").catch((error: unknown) => {
         if (!(error instanceof PreviewUnavailableError)) throw error;
         reportFailure("deploy: preview unavailable", error, d.id);
         return undefined;
@@ -915,7 +917,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     async appLogs(idOrName, opts): Promise<string | null> {
       if (!deps.provider.logs) return null;
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
-      if (!d || d.status !== "running") return null;
+      if (!d || (d.status !== "running" && !(d.preview && d.status === "stopped"))) return null;
       return deps.provider.logs(d, opts);
     },
 

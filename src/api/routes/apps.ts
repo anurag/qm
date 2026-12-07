@@ -14,7 +14,7 @@ import {
 import { spawn } from "node:child_process";
 import { basename, dirname } from "node:path";
 import { appView, type App, type DeployInput, type RedeployInput } from "../app.ts";
-import { errMessage, reportFailureAs, swallowAs } from "../../util/errors.ts";
+import { errMessage, reportFailure, reportFailureAs, swallowAs } from "../../util/errors.ts";
 import { escapeHtml, relayStream } from "../../../plugins/chassis/src/http.ts";
 import { canonicalPayload } from "../../../plugins/chassis/src/source-auth-sign.ts";
 import { frameAncestorsDirective, sendJson, UNTRUSTED_CONTENT_SANDBOX_CSP, verifyOrReject } from "../http.ts";
@@ -44,6 +44,7 @@ import {
   relayPreviewWebSocket,
 } from "../../deploy/preview-websocket.ts";
 import { appGitParts, isAppGitRoute } from "../../../plugins/chassis/src/app-git.ts";
+import { invalidateRenderPreview } from "../../deploy/render-preview.ts";
 
 function appProxyAgent(port?: number): { agent?: SocksProxyAgent } {
   if (port === undefined) return {};
@@ -127,7 +128,7 @@ async function proxyApp(ctx: BaseCtx): Promise<void> {
       return;
     }
   }
-  const reach = await app.reachApp(id, principal);
+  const reach = await app.reachApp(id, principal, { runtime: proxyRuntime(ctx) });
   return proxyReach(ctx, reach, subPath, principal, { sandbox: true });
 }
 
@@ -178,7 +179,7 @@ async function proxyAdminApp(ctx: BaseCtx): Promise<void> {
     resource: publishedApp.id,
     scopeLabel: publishedApp.ownerScopeId,
   });
-  const reach = await app.reachApp(parts.id, "", { bypassAcl: true });
+  const reach = await app.reachApp(parts.id, "", { bypassAcl: true, runtime: proxyRuntime(ctx) });
   return proxyReach(ctx, reach, parts.subPath, undefined, { sandbox: true });
 }
 
@@ -528,12 +529,22 @@ function sendWarmingPage(res: BaseCtx["res"]): void {
   res.end(WARMING_PAGE_HTML);
 }
 
+function proxyRuntime({ method, req, upgrade }: BaseCtx): "refresh" | undefined {
+  if (
+    upgrade ||
+    (method !== "GET" && method !== "HEAD") ||
+    req.headers["transfer-encoding"] ||
+    Number(req.headers["content-length"]) > 0
+  )
+    return "refresh";
+}
+
 async function proxyReach(
   ctx: BaseCtx,
   reach: Awaited<ReturnType<App["reachApp"]>>,
   subPath: string,
   viewer?: string,
-  opts?: { sandbox?: boolean; frameAncestors?: readonly string[] },
+  opts?: { sandbox?: boolean; frameAncestors?: readonly string[]; retried?: true },
 ): Promise<void> {
   const { req, res, deps, url, method } = ctx;
   if (res.destroyed) return;
@@ -580,7 +591,8 @@ async function proxyReach(
       timeoutMs: deps.deployDialTimeoutMs ?? CONFIG_DEFAULTS.deployDialTimeoutMs,
       ...appProxyAgent(reach.endpoint.socksProxyPort),
     };
-    if (reach.preview) relayPreviewWebSocket(req, res, ctx.upgrade, target);
+    if (reach.preview)
+      relayPreviewWebSocket(req, res, ctx.upgrade, target, (status) => invalidateRenderPreview(host, status));
     else relayWebSocket(res, ctx.upgrade, target, "deployment-websocket");
     return;
   }
@@ -607,6 +619,21 @@ async function proxyReach(
     return;
   }
   const htmlNav = wantsWarmingPage(req, method);
+  let retrying = false;
+  const retry = () => {
+    if (!reach.preview || opts?.retried || proxyRuntime(ctx) || res.headersSent || res.destroyed) return false;
+    if (retrying) return true;
+    retrying = true;
+    void ctx.app
+      .reachApp(reach.id, viewer ?? "", { bypassAcl: true, runtime: "refresh" })
+      .then((fresh) => proxyReach(ctx, fresh, subPath, viewer, { ...opts, retried: true }))
+      .catch((error: unknown) => {
+        reportFailure("preview gateway recovery", error, reach.id);
+        if (!res.headersSent && !res.destroyed)
+          sendJson(res, 502, { error: "bad_gateway", message: "app unreachable" });
+      });
+    return true;
+  };
   const up = requestFn(
     {
       hostname: host,
@@ -618,11 +645,21 @@ async function proxyReach(
     },
     (upRes) => {
       up.setTimeout(0);
+      const status = upRes.statusCode ?? 502;
+      const appResponded = upRes.headers["x-qm-render-app-response"] === "1";
+      delete upRes.headers["x-qm-render-app-response"];
+      if (reach.preview && !appResponded && invalidateRenderPreview(host, status)) {
+        if (retry() || htmlNav) {
+          upRes.resume();
+          if (!retrying) sendWarmingPage(res);
+          return;
+        }
+      }
       markUpstreamUp(upstreamKey);
-      armThrottleShield(upstreamKey, upRes.statusCode ?? 0, upRes);
+      armThrottleShield(upstreamKey, status, upRes);
       const headers = gatewaySafeResponseHeaders(upRes.headers, opts?.sandbox ?? false, opts?.frameAncestors);
       if (opts?.frameAncestors !== undefined) res.removeHeader("content-security-policy");
-      res.writeHead(upRes.statusCode ?? 502, headers);
+      res.writeHead(status, headers);
       relayStream(upRes, res);
     },
   );
@@ -632,17 +669,22 @@ async function proxyReach(
     deps.deployDialTimeoutMs ?? CONFIG_DEFAULTS.deployDialTimeoutMs,
   );
   up.setTimeout(dialMs, () => {
+    if (reach.preview) invalidateRenderPreview(host);
+    if (retry()) return up.destroy();
     if (htmlNav && !res.headersSent) sendWarmingPage(res);
     else if (!res.headersSent) sendJson(res, 504, { error: "gateway_timeout", message: "app did not respond" });
     else res.end();
     up.destroy();
   });
   up.on("error", () => {
+    if (reach.preview) invalidateRenderPreview(host);
+    if (retry()) return;
     if (htmlNav && !res.headersSent) sendWarmingPage(res);
     else if (!res.headersSent) sendJson(res, 502, { error: "bad_gateway", message: "app unreachable" });
     else res.end();
   });
   if (bufferedBody !== null) up.end(bufferedBody);
+  else if (reach.preview && !proxyRuntime(ctx)) up.end();
   else relayStream(req, up);
   return;
 }
@@ -711,10 +753,15 @@ function appFetchHttp1(
       },
       async (response) => {
         clearTimeout(timeout);
+        const status = response.statusCode ?? 502;
+        if (endpoint.preview && response.headers["x-qm-render-app-response"] !== "1")
+          invalidateRenderPreview(host, status);
+        delete response.headers["x-qm-render-app-response"];
         try {
           const collected = await boundedResponseBody(response, maxBytes, deadline - Date.now());
-          resolve({ status: response.statusCode ?? 502, headers: response.headers, ...collected });
+          resolve({ status, headers: response.headers, ...collected });
         } catch (error) {
+          if (endpoint.preview) invalidateRenderPreview(host);
           reject(error);
         }
       },
@@ -723,6 +770,7 @@ function appFetchHttp1(
     timeout.unref();
     request.on("error", (error) => {
       clearTimeout(timeout);
+      if (endpoint.preview) invalidateRenderPreview(host);
       reject(error);
     });
     request.end();
@@ -935,7 +983,8 @@ export async function proxyAppSubdomain(ctx: BaseCtx): Promise<boolean> {
   const bareApp = url.searchParams.get("__qm_no_shell") === "1";
   url.searchParams.delete("__qm_no_shell");
   const isTopDocument = String(req.headers["sec-fetch-dest"] ?? "") === "document";
-  const previewSocketClient = publishedApp?.preview && pathname === PREVIEW_WEBSOCKET_PATH && !ctx.upgrade;
+  const previewSocketClient =
+    publishedApp?.preview && pathname === PREVIEW_WEBSOCKET_PATH && ctx.method === "GET" && !ctx.upgrade;
   const isShellRequest = pathname.startsWith(APP_SHELL_PATH_PREFIX) && !previewSocketClient;
   const canManage = sub && !session?.appOnly ? await app.canManageApp(slug, { actorId: sub }) : false;
   let authenticatedPermission: Permission | null = null;
@@ -1019,11 +1068,10 @@ export async function proxyAppSubdomain(ctx: BaseCtx): Promise<boolean> {
   const reach =
     session?.appOnly && !isPublic && !authenticatedPermission
       ? { status: publishedApp ? ("denied" as const) : ("not_found" as const) }
-      : await app.reachApp(
-          publishedApp?.id ?? slug,
-          viewer,
-          canManage || isPublic || session?.appOnly ? { bypassAcl: true } : undefined,
-        );
+      : await app.reachApp(publishedApp?.id ?? slug, viewer, {
+          ...(canManage || isPublic || session?.appOnly ? { bypassAcl: true } : {}),
+          runtime: previewSocketClient ? "skip" : proxyRuntime(ctx),
+        });
   if (reach.status === "denied") {
     const owner = (await app.getApp(slug).catch(swallowAs("apps: load app", null)))?.ownerScopeId;
     const ev = {
@@ -1439,7 +1487,7 @@ async function fetchApp(ctx: ApiCtx): Promise<void> {
       message: `maxBytes must be an integer from 1 to ${AGENT_FETCH_MAX_BYTES}`,
     });
   }
-  const reach = await app.reachApp(params.id!, viewer);
+  const reach = await app.reachApp(params.id!, viewer, { runtime: "refresh" });
   if (reach.status === "unavailable")
     return sendJson(res, 503, { error: "unavailable", message: "preview is temporarily unavailable" });
   if (reach.status !== "ok") return sendJson(res, 404, { error: "not_found" });

@@ -95,10 +95,10 @@ export async function runRenderApp({
   readinessSweepMs = READINESS_SWEEP_MS,
   preview = false,
 } = {}) {
-  const gatewayToken = env.QM_RENDER_APP_TOKEN;
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  const gatewayToken = preview ? manifest.gatewayToken : env.QM_RENDER_APP_TOKEN;
   if (typeof gatewayToken !== "string" || !/^[a-zA-Z0-9_-]{43}$/.test(gatewayToken))
     throw new Error("Render app requires a private gateway token");
-  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   if (typeof manifest.readinessNonce !== "string" || !/^[a-zA-Z0-9_-]{43}$/.test(manifest.readinessNonce))
     throw new Error("Invalid Render app readiness nonce");
   const privileged = process.getuid?.() === 0;
@@ -114,11 +114,7 @@ export async function runRenderApp({
   delete appEnv.QM_RENDER_APP_TOKEN;
   if (preview) delete appEnv.DATA_DIR;
   if (privileged) {
-    if (preview) {
-      await mkdir(dataDir, { recursive: true });
-      await lchown(dataDir, APP_UID, APP_GID);
-    }
-    appEnv.HOME = preview ? dataDir : "/home/app";
+    appEnv.HOME = "/home/app";
     appEnv.USER = "app";
     appEnv.LOGNAME = "app";
     const own = async (dir) => {
@@ -305,7 +301,7 @@ export function createRenderAppGateway({ token, readinessNonce, appPort = 8081, 
       return;
     }
     const upstream = request(options(req), (response) => {
-      res.writeHead(response.statusCode ?? 502, response.headers);
+      res.writeHead(response.statusCode ?? 502, { ...response.headers, "x-qm-render-app-response": "1" });
       response.pipe(res);
     });
     upstream.on("error", () => {
@@ -340,7 +336,11 @@ export function createRenderAppGateway({ token, readinessNonce, appPort = 8081, 
       response.on("finish", () => socket.end());
       response.on("error", () => socket.destroy());
       res.on("aborted", () => socket.destroy());
-      response.writeHead(res.statusCode ?? 502, { ...res.headers, connection: "close" });
+      response.writeHead(res.statusCode ?? 502, {
+        ...res.headers,
+        "x-qm-render-app-response": "1",
+        connection: "close",
+      });
       res.pipe(response);
     });
     upstream.on("upgrade", (res, connection, upstreamHead) => {

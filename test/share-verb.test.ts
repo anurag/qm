@@ -796,6 +796,17 @@ test("POST /v1/share: a single toScope (scope id) → 200 grant; a name → dire
   assert.equal(posted.body.target.scope, scopeId("channel", "C1"));
 });
 
+test("app share offers keep public links off previews while retaining signed-in sharing", async () => {
+  const state = await ownerState();
+  state.artifacts["deploy:preview"] = { ...state.artifacts["deploy:D1"]!, id: "preview", preview: true };
+  const service = createControlService({ ...fakeApp(state), appGrantees: async () => [] });
+  const published = await service.shareAccess("deploy", "D1", cap("U1"), testTenant);
+  const preview = await service.shareAccess("deploy", "preview", cap("U1"), testTenant);
+  assert.ok(published.ok && preview.ok);
+  assert.equal(published.offers.public, true);
+  assert.deepEqual(preview.offers, { ...published.offers, public: false });
+});
+
 test("POST /v1/share: no capability → 403; bad type/missing fields → 400; non-admin org cede → 403", async () => {
   const state = await ownerState();
   assert.equal((await callShareRoute(state, null, { type: "file", id: "F1", toScope: "org" })).status, 403);

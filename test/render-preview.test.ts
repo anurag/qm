@@ -10,7 +10,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import { responseOnSocket } from "../plugins/chassis/src/websocket-relay.ts";
 import { relayPreviewWebSocket } from "../src/deploy/preview-websocket.ts";
 import type { StoredRenderDeploy } from "../src/deploy/render-deploy-provider.ts";
-import { withRenderPreviews } from "../src/deploy/render-preview.ts";
+import { invalidateRenderPreview, withRenderPreviews } from "../src/deploy/render-preview.ts";
 import { parseTar } from "../src/sandbox/tar.ts";
 import { createFakeRender, fakeApp } from "./support/fake-render.ts";
 import { testAdvisoryLock, testMap } from "./support/test-database.ts";
@@ -32,6 +32,8 @@ test("Render previews reattach after core restart, wake once, and leave regular 
   let wakes = 0;
   let nonce = "";
   let ingressHealthy = true;
+  let launchFails = false;
+  let probes = 0;
   let id = "";
   const provider = () =>
     withRenderPreviews(
@@ -48,11 +50,21 @@ test("Render previews reattach after core restart, wake once, and leave regular 
         advisoryLock: lock,
         client: {
           ...fake.client,
+          async previewImage(source, name) {
+            assert.match(source, /^docker\.io\/library\/node:.*-alpine.*@sha256:/);
+            fake.publishImage(source, source.slice(source.lastIndexOf("@") + 1));
+            return (await fake.client.importImage(source, name)).id;
+          },
+          async execCommand(_id, command) {
+            if (command.startsWith("tail")) return { exitCode: 0, stdout: "package install failed", stderr: "" };
+            if (launchFails) return { exitCode: 2, stdout: "", stderr: "" };
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
           async publicUrl(sandboxId) {
             id = sandboxId;
             return "https://preview.test/";
           },
-          async writeFileBytes(_id, _path, bytes) {
+          async writeBundle(_id, _path, bytes) {
             const files = await parseTar(bytes);
             nonce = JSON.parse(files.find(({ path }) => path === "app.json")!.data.toString()).readinessNonce;
             assert.equal(files.find(({ path }) => path === "app/app.txt")?.data.toString(), "preview content");
@@ -67,14 +79,16 @@ test("Render previews reattach after core restart, wake once, and leave regular 
         },
       },
     );
-  t.mock.method(globalThis, "fetch", async () =>
-    ingressHealthy && fake.sandboxes.get(id)?.status === "running"
+  t.mock.method(globalThis, "fetch", async () => {
+    probes++;
+    return ingressHealthy && fake.sandboxes.get(id)?.status === "running"
       ? new Response(null, { status: 204, headers: { "x-qm-render-app-ready": nonce } })
-      : new Response(null, { status: 503 }),
-  );
+      : new Response(null, { status: 503 });
+  });
   assert.equal((await provider().apply(production, version)).host, "web-service.test");
   assert.equal((await provider().apply(preview, version)).host, "preview.test");
   fake.sandboxes.get(id)!.status = "suspended";
+  invalidateRenderPreview("preview.test", 503);
   const restarted = provider();
   const result = await Promise.all([
     restarted.resolveEndpoint!(preview, version),
@@ -86,7 +100,11 @@ test("Render previews reattach after core restart, wake once, and leave regular 
   );
   assert.equal(wakes, 1);
   assert.equal(published, 1);
+  const afterWake = probes;
+  for (let i = 0; i < 10; i++) assert.equal((await restarted.resolveEndpoint!(preview, version))?.host, "preview.test");
+  assert.equal(probes, afterWake);
   ingressHealthy = false;
+  invalidateRenderPreview("preview.test", 503);
   await assert.rejects(restarted.resolveEndpoint!(preview, version), /is unavailable/);
   assert.equal(fake.sandboxes.get(id)?.status, "running");
   assert.deepEqual(fake.terminated, []);
@@ -95,11 +113,22 @@ test("Render previews reattach after core restart, wake once, and leave regular 
   await restarted.destroy(preview);
   assert.deepEqual(fake.terminated, [id]);
   assert.equal(await store.get(preview.id), null);
+  launchFails = true;
+  await assert.rejects(restarted.apply(preview, version), /last 4,000 bytes\):\npackage install failed/);
+  assert.equal((await store.get(preview.id))?.sandboxId, id);
+  assert.equal(fake.sandboxes.get(id)?.status, "running", "the failed sandbox still holds the full log");
+  await restarted.destroy(preview);
+  assert.equal(fake.sandboxes.get(id)?.status, "terminated");
 });
 
 test("preview heartbeat closes a stale socket with a reconnect signal and relays a fresh socket", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval"] });
-  const upstream = new WebSocketServer({ port: 0, autoPong: false });
+  const report = t.mock.method(console, "error", () => {});
+  const upstream = new WebSocketServer({
+    port: 0,
+    autoPong: false,
+    verifyClient: ({ req }, done) => (req.url === "/rejected" ? done(false, 503) : done(true)),
+  });
   upstream.on("connection", (socket) => socket.on("message", (value) => socket.send(String(value))));
   await once(upstream, "listening");
   const server = createServer();
@@ -112,7 +141,7 @@ test("preview heartbeat closes a stale socket with a reconnect signal and relays
         hostname: "127.0.0.1",
         port: (upstream.address() as AddressInfo).port,
         tls: false,
-        path: "/socket",
+        path: req.url!,
         headers: {},
       },
     ),
@@ -135,4 +164,11 @@ test("preview heartbeat closes a stale socket with a reconnect signal and relays
   const reply = once(second, "message");
   second.send("reconnected");
   assert.equal(String((await reply)[0]), "reconnected");
+  const rejected = new WebSocket(new URL("/rejected", url));
+  t.after(() => rejected.terminate());
+  rejected.on("error", () => {});
+  const [, response] = await once(rejected, "unexpected-response");
+  response.resume();
+  assert.equal(response.statusCode, 503);
+  assert.ok(report.mock.calls.some(({ arguments: args }) => String(args[0]).includes("Upstream returned HTTP 503")));
 });
