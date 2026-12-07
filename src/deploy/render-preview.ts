@@ -9,7 +9,7 @@ import { makeTar } from "../sandbox/tar.ts";
 import { sleep } from "../util/async.ts";
 import { execFailure } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
-import { PreviewUnavailableError, type DeployProvider } from "./deploy-provider.ts";
+import { PreviewStartupError, PreviewUnavailableError, type DeployProvider } from "./deploy-provider.ts";
 import type { DeployEndpoint, PublishedApp } from "./deploy-store.ts";
 import { probeRenderApp, renderAppEndpoint, type StoredRenderDeploy } from "./render-deploy-provider.ts";
 import {
@@ -202,14 +202,14 @@ export function withRenderPreviews(
         const logs = await client
           .execCommand(sandbox.id, `tail -c 4000 ${shq(APP_LOG_PATH)}`)
           .catch((logError: unknown) => {
-            throw new AggregateError([error, logError], detail);
+            throw new PreviewStartupError(detail, { cause: new AggregateError([error, logError], detail) });
           });
         const report = appReporter(
           undefined,
           app,
           version.env,
         )("app_start_failed", `${detail}\nStartup log (last 4,000 bytes):\n${logs.stdout || logs.stderr || "(none)"}`);
-        throw new Error(report.message, { cause: error });
+        throw new PreviewStartupError(report.message, { cause: error });
       }
       await save({ ...row, sandboxId: sandbox.id, host: address.host, liveVersion: version.version });
       recent.set(address.host, true);

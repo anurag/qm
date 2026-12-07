@@ -4,6 +4,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDeployService } from "../src/deploy/deploy-service.ts";
+import { PreviewStartupError } from "../src/deploy/deploy-provider.ts";
 import { createDeployStore, type DeployStore } from "../src/deploy/deploy-store.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
 import { scopeId } from "../src/types.ts";
@@ -20,8 +21,9 @@ function agent(failRestore = false) {
     deployStore: store,
     provider: {
       profile: { managedScaleToZero: false },
-      apply: async () => {
+      apply: async (app) => {
         applies++;
+        if (app.preview && failRestore && applies > 1) throw new PreviewStartupError("runtime unavailable");
         if (failRestore && applies > 1) throw new Error("runtime unavailable");
         return { host: "127.0.0.1", port: 20200 + applies };
       },
@@ -129,6 +131,23 @@ test("a failed preview restore leaves its startup log available without exposing
   assert.deepEqual(counts(), { applies: 2, destroys: 1 });
   assert.equal(await deploy.appLogs(app.id, { tailLines: 20 }), "runtime unavailable");
   assert.equal((await deploy.reachApp(app.id, "U1")).status, "not_found");
+});
+
+test("a failed preview update leaves its startup log available without retrying on access", async () => {
+  const { deploy, store, counts } = agent(true);
+  const app = await store.create({
+    ownerScopeId: scopeId("personal", "U1"),
+    createdBy: "U1",
+    entrypoint: "server.js",
+    snapshotDir: mkdtempSync(join(tmpdir(), "preview-update-")),
+    preview: true,
+  });
+  await store.setStatus(app.id, "archived");
+  await deploy.restoreApp(app.id);
+  await assert.rejects(() => deploy.redeploy(app.id, { entrypoint: "fail.js", files: [] }), /runtime unavailable/);
+  assert.equal((await deploy.reachApp(app.id, "U1")).status, "not_found");
+  assert.equal(await deploy.appLogs(app.id, { tailLines: 20 }), "runtime unavailable");
+  assert.deepEqual(counts(), { applies: 2, destroys: 0 });
 });
 
 test("restore is idempotent for retries and concurrent callers", async () => {

@@ -3,6 +3,7 @@ import type { PublishedApp, DeployEndpoint, AppVersion } from "./deploy-store.ts
 export type { DeployEndpoint };
 
 export class PreviewUnavailableError extends Error {}
+export class PreviewStartupError extends Error {}
 
 export type ObserveAppIngress = (
   status?: number,

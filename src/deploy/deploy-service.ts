@@ -28,6 +28,7 @@ import {
   type AppVersion,
 } from "./deploy-store.ts";
 import {
+  PreviewStartupError,
   PreviewUnavailableError,
   type DeployProfile,
   type DeployProvider,
@@ -361,7 +362,16 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         const files = await deps.deployStore.filesOf(id, version.commit);
         materialized = { ...version, snapshotDir: await snapshotFiles(deps.deployDir, files) };
       }
-      endpoint = await deps.provider.apply(d, materialized);
+      try {
+        endpoint = await deps.provider.apply(d, materialized);
+      } catch (error) {
+        if (stored.status === "running" && error instanceof PreviewStartupError) {
+          await deps.deployStore.setStatus(id, "stopped").catch((statusError: unknown) => {
+            throw new AggregateError([error, statusError], errMessage(error));
+          });
+        }
+        throw error;
+      }
     }
     if (alwaysOn !== undefined) await deps.deployStore.setAlwaysOn(id, alwaysOn);
     if (endpoint.image && endpoint.image !== version.image) {
@@ -683,14 +693,12 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         if (d.status !== "archived") throw new Error(`app is not archived: ${id}`);
         const version = currentVersionOf(d);
         if (!version) throw new Error(`no such version ${d.currentVersion}`);
-        let applied = false;
         try {
           const placed = (await liveEdits.runningVersion(d)) ?? version;
           const endpoint = await applyVersion(id, placed);
-          applied = true;
           await markVersionRunning(id, version.version, endpoint, placed.commit);
         } catch (error) {
-          if (!d.preview || applied)
+          if (!(error instanceof PreviewStartupError))
             await deps.provider
               .destroy(d)
               .catch((cleanupError) => swallow("deploy restore runtime cleanup", cleanupError));
