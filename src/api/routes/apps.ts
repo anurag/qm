@@ -669,15 +669,21 @@ async function proxyReach(
     deps.deployDialTimeoutMs ?? CONFIG_DEFAULTS.deployDialTimeoutMs,
   );
   up.setTimeout(dialMs, () => {
-    if (reach.preview) invalidateRenderPreview(host);
+    if (reach.preview) {
+      invalidateRenderPreview(host);
+      reportFailure("preview gateway timeout", new Error(`Upstream did not respond within ${dialMs} ms`), reach.id);
+    }
     if (retry()) return up.destroy();
     if (htmlNav && !res.headersSent) sendWarmingPage(res);
     else if (!res.headersSent) sendJson(res, 504, { error: "gateway_timeout", message: "app did not respond" });
     else res.end();
     up.destroy();
   });
-  up.on("error", () => {
-    if (reach.preview) invalidateRenderPreview(host);
+  up.on("error", (error) => {
+    if (reach.preview && !retrying && !res.destroyed && !res.writableEnded) {
+      invalidateRenderPreview(host);
+      reportFailure("preview gateway transport", error, reach.id);
+    }
     if (retry()) return;
     if (htmlNav && !res.headersSent) sendWarmingPage(res);
     else if (!res.headersSent) sendJson(res, 502, { error: "bad_gateway", message: "app unreachable" });
