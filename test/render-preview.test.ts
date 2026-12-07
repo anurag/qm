@@ -80,6 +80,8 @@ test("Render previews reattach after core restart, wake once, and leave regular 
             assert.equal(manifest.mode, 0o600);
             const { readinessNonce, gatewayToken, runtimeEnv, ...source } = JSON.parse(manifest.data.toString());
             assert.deepEqual(source, artifact);
+            assert.equal(Buffer.from(gatewayToken, "base64url").length, 32);
+            assert.deepEqual(runtimeEnv, {});
             nonce = readinessNonce;
           },
           async runScript() {
