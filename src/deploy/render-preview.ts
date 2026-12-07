@@ -11,13 +11,14 @@ import { execFailure } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
 import { PreviewStartupError, PreviewUnavailableError, type DeployProvider } from "./deploy-provider.ts";
 import type { DeployEndpoint, PublishedApp } from "./deploy-store.ts";
+import type { RenderDeployArtifacts } from "./render-deploy-artifacts.ts";
 import { probeRenderApp, renderAppEndpoint, type StoredRenderDeploy } from "./render-deploy-provider.ts";
 import {
   APP_LOG_PATH,
+  REPORT_LOG_BYTES,
   appEnv,
   appLogs,
   appReporter,
-  bundleEntries,
   recentAppChecks,
 } from "./shared-deploy-provider.ts";
 
@@ -50,7 +51,13 @@ export function withRenderPreviews(
     client,
     store,
     advisoryLock,
-  }: { client: RenderPreviewClient; store: DurableMap<StoredRenderDeploy>; advisoryLock: AdvisoryLock },
+    artifacts,
+  }: {
+    client: RenderPreviewClient;
+    store: DurableMap<StoredRenderDeploy>;
+    advisoryLock: AdvisoryLock;
+    artifacts: RenderDeployArtifacts;
+  },
 ): DeployProvider {
   const name = (app: PublishedApp) => `qm-preview-${app.id}`;
   const lock = <T>(app: PublishedApp, fn: () => Promise<T>) => advisoryLock.withLock(`render-preview:${app.id}`, fn);
@@ -121,12 +128,12 @@ export function withRenderPreviews(
       const old = await store.get(app.id);
       const token = old?.token ?? randomBytes(32).toString("base64url");
       const row: StoredRenderDeploy = { deploymentId: app.id, token, appRegion: "oregon", suspended: false };
-      const [image, prepare, start, sqlite, source] = await Promise.all([
+      const [image, prepare, start, sqlite, artifact] = await Promise.all([
         runnerImage(),
         readFile(new URL("prepare.sh", runner)),
         readFile(new URL("start.mjs", runner)),
         readFile(new URL("sqlite.mjs", runner)),
-        bundleEntries(version.snapshotDir),
+        artifacts.prepare(app, version),
       ]);
       const archive = await makeTar([
         { path: "prepare.sh", data: prepare },
@@ -137,14 +144,13 @@ export function withRenderPreviews(
           mode: 0o600,
           data: Buffer.from(
             JSON.stringify({
-              entrypoint: version.entrypoint,
+              ...artifact,
               runtimeEnv: appEnv(version.env),
               readinessNonce: readinessNonce(token),
               gatewayToken: token,
             }),
           ),
         },
-        ...source.map((file) => ({ ...file, path: `app/${file.path}` })),
       ]);
       if (old?.sandboxId) await client.terminate(old.sandboxId);
       else for (const untracked of await client.listLive(name(app))) await client.terminate(untracked.id);
@@ -198,9 +204,9 @@ export function withRenderPreviews(
         if (started.exitCode !== 0) throw execFailure("Render preview launch", { ...started, code: started.exitCode });
         await waitReady(address, token);
       } catch (error) {
-        const detail = `Render preview did not start. If created, ${APP_LOG_PATH} remains in sandbox ${sandbox.id} until the sandbox terminates. GET /v1/apps/${app.id}/logs can show up to its last 2,000 lines, and a Render workspace operator can download the complete file.`;
+        const detail = `Render preview did not start. If created, ${APP_LOG_PATH} remains in sandbox ${sandbox.id} until the sandbox terminates. GET /v1/apps/${app.id}/logs can show the latest output. A Render workspace operator can download the complete file.`;
         const logs = await client
-          .execCommand(sandbox.id, `tail -c 4000 ${shq(APP_LOG_PATH)}`)
+          .execCommand(sandbox.id, `tail -c ${REPORT_LOG_BYTES} ${shq(APP_LOG_PATH)}`)
           .catch((logError: unknown) => {
             throw new PreviewStartupError(detail, { cause: new AggregateError([error, logError], detail) });
           });
@@ -208,7 +214,10 @@ export function withRenderPreviews(
           undefined,
           app,
           version.env,
-        )("app_start_failed", `${detail}\nStartup log (last 4,000 bytes):\n${logs.stdout || logs.stderr || "(none)"}`);
+        )(
+          "app_start_failed",
+          `${detail}\nStartup log (last ${REPORT_LOG_BYTES.toLocaleString("en-US")} bytes):\n${logs.stdout || logs.stderr || "(none)"}`,
+        );
         throw new PreviewStartupError(report.message, { cause: error });
       }
       await save({ ...row, sandboxId: sandbox.id, host: address.host, liveVersion: version.version });
@@ -285,6 +294,7 @@ export function withRenderPreviews(
         const record = await store.get(app.id);
         if (record?.sandboxId) await client.terminate(record.sandboxId);
         else for (const untracked of await client.listLive(name(app))) await client.terminate(untracked.id);
+        await artifacts.revoke(app.id);
         await store.delete(app.id);
       });
     },

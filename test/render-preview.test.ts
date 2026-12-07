@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 import WebSocket, { WebSocketServer } from "ws";
 import { responseOnSocket } from "../plugins/chassis/src/websocket-relay.ts";
@@ -17,15 +14,10 @@ import { testAdvisoryLock, testMap } from "./support/test-database.ts";
 
 test("Render previews reattach after core restart, wake once, and leave regular apps on the published provider", async (t) => {
   const fake = createFakeRender();
-  const snapshotDir = await mkdtemp(join(tmpdir(), "render-preview-source-"));
-  t.after(async () => {
-    fake.cleanup();
-    await rm(snapshotDir, { recursive: true, force: true });
-  });
-  await writeFile(join(snapshotDir, "app.txt"), "preview content");
+  t.after(() => fake.cleanup());
   const store = testMap<StoredRenderDeploy>();
   const lock = testAdvisoryLock();
-  const version = { version: 1, createdAt: Date.now(), entrypoint: "node app.js", snapshotDir };
+  const version = { version: 1, createdAt: Date.now(), entrypoint: "node app.js", snapshotDir: "/unused" };
   const preview = { ...fakeApp([version]), preview: true as const };
   const production = fakeApp([version]);
   let published = 0;
@@ -35,6 +27,13 @@ test("Render previews reattach after core restart, wake once, and leave regular 
   let launchFails = false;
   let probes = 0;
   let id = "";
+  let revoked = "";
+  const artifact = {
+    url: "https://core.test/v1/apps/app/git",
+    token: "qa",
+    commit: "a".repeat(40),
+    entrypoint: version.entrypoint,
+  };
   const provider = () =>
     withRenderPreviews(
       {
@@ -48,6 +47,17 @@ test("Render previews reattach after core restart, wake once, and leave regular 
       {
         store,
         advisoryLock: lock,
+        artifacts: {
+          async prepare() {
+            return artifact;
+          },
+          async revoke(appId) {
+            revoked = appId;
+          },
+          async authorizes() {
+            return undefined;
+          },
+        },
         client: {
           ...fake.client,
           async previewImage(source, name) {
@@ -66,8 +76,11 @@ test("Render previews reattach after core restart, wake once, and leave regular 
           },
           async writeBundle(_id, _path, bytes) {
             const files = await parseTar(bytes);
-            nonce = JSON.parse(files.find(({ path }) => path === "app.json")!.data.toString()).readinessNonce;
-            assert.equal(files.find(({ path }) => path === "app/app.txt")?.data.toString(), "preview content");
+            const manifest = files.find(({ path }) => path === "app.json")!;
+            assert.equal(manifest.mode, 0o600);
+            const { readinessNonce, gatewayToken, runtimeEnv, ...source } = JSON.parse(manifest.data.toString());
+            assert.deepEqual(source, artifact);
+            nonce = readinessNonce;
           },
           async runScript() {
             return { exitCode: 0, stdout: "", stderr: "" };
@@ -112,6 +125,7 @@ test("Render previews reattach after core restart, wake once, and leave regular 
   assert.equal((await restarted.resolveEndpoint!(preview, version))?.host, "preview.test");
   await restarted.destroy(preview);
   assert.deepEqual(fake.terminated, [id]);
+  assert.equal(revoked, preview.id);
   assert.equal(await store.get(preview.id), null);
   launchFails = true;
   await assert.rejects(restarted.apply(preview, version), /last 4,000 bytes\):\npackage install failed/);

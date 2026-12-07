@@ -358,7 +358,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       endpoint = await deps.provider.reconcile(d, version, await deps.deployStore.bundleOf(id, version.commit));
     } else {
       let materialized = version;
-      if (version.commit) {
+      if (version.commit && !deps.provider.gitCheckout) {
         const files = await deps.deployStore.filesOf(id, version.commit);
         materialized = { ...version, snapshotDir: await snapshotFiles(deps.deployDir, files) };
       }

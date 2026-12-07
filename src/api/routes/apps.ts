@@ -30,6 +30,7 @@ import type { AppViewAuthMode } from "../../deploy/page-views.ts";
 import { principalDestination } from "../../reach/reach.ts";
 import { FRAME_SESSION_COOKIE, portalSession, portalSessionFrom } from "../../deploy/viewer-session.ts";
 import { appNameFromLabel, labelOfAppHost } from "../../tenants/app-handle.ts";
+import { APP_LOG_MAX_TAIL_LINES } from "../../deploy/shared-deploy-provider.ts";
 import { isDnsLabel } from "../../../plugins/chassis/src/dns-label.ts";
 import { tenantAppHandle } from "../../tenants/settings.ts";
 import { appSubdomainUrlOf } from "../../deploy/deploy-store.ts";
@@ -1494,7 +1495,6 @@ function textContentType(contentType: string): boolean {
 }
 
 const LOGS_DEFAULT_TAIL_LINES = 200;
-const LOGS_MAX_TAIL_LINES = 2000;
 
 async function appLogs(ctx: ApiCtx): Promise<void> {
   const { res, app, params, capability, actor, url } = ctx;
@@ -1502,10 +1502,10 @@ async function appLogs(ctx: ApiCtx): Promise<void> {
   if (!viewer) return sendJson(res, 401, { error: "capability_required" });
   const rawTail = url.searchParams.get("tailLines");
   const tailLines = rawTail === null ? LOGS_DEFAULT_TAIL_LINES : Number(rawTail);
-  if (!Number.isInteger(tailLines) || tailLines < 1 || tailLines > LOGS_MAX_TAIL_LINES) {
+  if (!Number.isInteger(tailLines) || tailLines < 1 || tailLines > APP_LOG_MAX_TAIL_LINES) {
     return sendJson(res, 400, {
       error: "bad_request",
-      message: `tailLines must be an integer from 1 to ${LOGS_MAX_TAIL_LINES}`,
+      message: `tailLines must be an integer from 1 to ${APP_LOG_MAX_TAIL_LINES}`,
     });
   }
   const result = await app.appLogsFor(params.id!, viewer, { tailLines });

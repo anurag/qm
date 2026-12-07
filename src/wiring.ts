@@ -1783,6 +1783,7 @@ export function buildApp(
       client: renderClient ?? createSdkRenderClient({ apiKey: render.apiKey, workspaceId: render.workspaceId }),
       store: renderDeployBodies,
       advisoryLock,
+      artifacts: renderArtifacts,
     });
   };
   const buildAwsDeploy = (): DeployProvider =>

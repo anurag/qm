@@ -5,12 +5,11 @@ import { errMessage, swallow } from "../util/errors.ts";
 import { redactSecrets } from "../../plugins/chassis/src/redact-secrets.ts";
 import { createSecretValueMasker } from "../security/secret-masking.ts";
 import type { PublishedApp } from "./deploy-store.ts";
-import { normalizeRelPath, readTree } from "./deploy-fs.ts";
 
 const EXIT_APP_SERVER_ERROR = 96;
 const EXIT_APP_EXITED = 98;
 const EXIT_APP_GONE = 99;
-const REPORT_LOG_BYTES = 4000;
+export const REPORT_LOG_BYTES = 4000;
 const REPORT_CONTEXT_LINES = 40;
 const READY_EXEC_WINDOW_SEC = 45;
 const READY_EXEC_GRACE_SEC = 15;
@@ -19,6 +18,7 @@ const EXITED_MARK = "qm: entrypoint exited";
 const APP_CHECK_CACHE_MS = 15_000;
 const APP_PID_PATH = "/tmp/qm-app.pid";
 export const APP_LOG_PATH = "/tmp/qm-app.log";
+export const APP_LOG_MAX_TAIL_LINES = 2000;
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -39,11 +39,6 @@ export const STOP_APP = [
   `if [ -n "$old" ]; then kill -TERM "-$old" 2>/dev/null || true; sleep 0.5; kill -KILL "-$old" 2>/dev/null || true; fi`,
   `rm -f ${shq(APP_PID_PATH)}`,
 ].join("; ");
-
-export async function bundleEntries(dir: string): Promise<Array<{ path: string; data: Uint8Array }>> {
-  const files = await readTree(dir, { tolerateMissing: true });
-  return files.map((f) => ({ path: normalizeRelPath(f.path), data: f.data }));
-}
 
 export const extractBundle = (bundle: string, guestDir: string, cleanup = ""): string =>
   `mkdir -p ${shq(guestDir)} && tar -xmf ${shq(bundle)} -C ${shq(guestDir)}; rc=$?; rm -f ${shq(bundle)}; ${cleanup ? `${cleanup}; ` : ""}exit $rc`;
@@ -120,7 +115,7 @@ export function appBoot(inner: string, appPort: number, prep = "true"): string {
 export const recentAppChecks = (): LRUCache<string, true> => new LRUCache({ max: 500, ttl: APP_CHECK_CACHE_MS });
 
 export async function appLogs(exec: Exec, tailLines: number): Promise<string> {
-  const lines = Math.max(1, Math.min(2000, Math.floor(tailLines)));
+  const lines = Math.max(1, Math.min(APP_LOG_MAX_TAIL_LINES, Math.floor(tailLines)));
   return (await exec(`tail -n ${lines} ${shq(APP_LOG_PATH)} 2>/dev/null || true`, 30)).stdout;
 }
 

@@ -109,7 +109,7 @@ export async function runRenderApp({
     if (secret.mode & 0o004 || secret.uid === APP_UID || (secret.mode & 0o040 && secret.gid === APP_GID))
       throw new Error(`Render app runner refuses a manifest the app user can read: ${manifestPath}`);
   }
-  const entrypoint = preview ? manifest.entrypoint : await prepareRenderApp(manifestPath, appDir, env);
+  const entrypoint = await prepareRenderApp(manifestPath, appDir, env);
   const appEnv = { ...env, ...manifest.runtimeEnv, PORT: String(appPort), DATA_DIR: dataDir };
   delete appEnv.QM_RENDER_APP_TOKEN;
   if (preview) delete appEnv.DATA_DIR;

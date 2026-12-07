@@ -458,6 +458,7 @@ export function createRenderDeployProvider(opts: RenderDeployProviderOptions): D
 
   return {
     profile: { managedScaleToZero: false, dataDir: "/data" },
+    gitCheckout: true,
     apply: (publishedApp, version) => serialized(publishedApp, () => apply(publishedApp, version)),
     async resolveEndpoint(publishedApp) {
       if (publishedApp.status === "archived") return null;
