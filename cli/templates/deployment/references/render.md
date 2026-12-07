@@ -87,6 +87,13 @@ App updates have downtime because Render stops the old instance before the new
 instance mounts the disk. Archive retains the disk and backup; restore reuses
 them. SQLite backups are asynchronous and can lose recent writes after disk
 loss. App code rollback does not reverse SQLite schema changes.
+
+Render previews use `publish` with `preview: true` and a separate app name.
+They require the existing signed-in app-subdomain gateway, a tenant app handle,
+and public sandbox ports in the Render workspace. The preview runs in the default
+sandbox group and has temporary storage. The gateway wakes a suspended preview
+after authorization. Archiving a preview terminates its sandbox.
+
 Native Render Sandboxes are workspace resources; do not create a second project
 for them. The CLI records resource IDs and the selected MinIO repository,
 branch, and commit in `render.resources.json`. Existing deployments record

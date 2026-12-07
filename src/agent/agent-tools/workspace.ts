@@ -349,6 +349,9 @@ export function workspaceTools(kit: ToolKit) {
           description: "Unique handle (lowercase letters/digits/hyphens) → /d/<name>/.",
         }),
       ),
+      preview: Type.Optional(
+        Type.Boolean({ description: "On Render, run a signed-in sandbox preview under a separate app name." }),
+      ),
       renameFrom: Type.Optional(Type.String({ description: "Existing app name to rename to `name`." })),
       env: Type.Optional(
         Type.Record(Type.String(), Type.String(), {
@@ -411,7 +414,7 @@ export function workspaceTools(kit: ToolKit) {
             ...(r.liveEdit ? { liveEdit: r.liveEdit } : {}),
           },
           text(
-            `${r.liveEdit ? describeLiveEdit(r, r.liveEdit) : `Published ${r.name ?? r.id} (v${r.version}) → ${r.url}`}\n${reach}${publicNote}${alwaysOnNote}${embedNote}${thumbnailNote}${dataNote}`,
+            `${r.liveEdit ? describeLiveEdit(r, r.liveEdit) : `${r.preview ? "Preview" : "Published"} ${r.name ?? r.id} (v${r.version}) → ${r.url}`}\n${reach}${publicNote}${alwaysOnNote}${embedNote}${thumbnailNote}${dataNote}`,
           ),
         );
       } catch (e) {

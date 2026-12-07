@@ -15,6 +15,7 @@ import { slackApprovalCardRoute } from "./slack/approval-cards.ts";
 import { createApprovalStore } from "./surfaces/approval-store.ts";
 import { createApprovalContinuation } from "./triggers/approval-continuation.ts";
 import { createRenderDeployProvider, type StoredRenderDeploy } from "./deploy/render-deploy-provider.ts";
+import { withRenderPreviews } from "./deploy/render-preview.ts";
 import { createRenderDeployArtifacts, type StoredRenderDeployCredential } from "./deploy/render-deploy-artifacts.ts";
 import { createRenderAppStorage, type StoredRenderAppStorage } from "./deploy/render-app-storage.ts";
 import { createVaultSecretStores } from "./credentials/vault-secret-store.ts";
@@ -1752,7 +1753,7 @@ export function buildApp(
       keyMaterial: config.connectorSecretKey,
       secrets: secretStore,
     });
-    return createRenderDeployProvider({
+    const published = createRenderDeployProvider({
       ...render,
       source: render.source,
       environmentId: render.environmentId,
@@ -1760,6 +1761,11 @@ export function buildApp(
       artifacts: renderArtifacts,
       advisoryLock,
       resources: storage,
+    });
+    return withRenderPreviews(published, {
+      client: renderClient ?? createSdkRenderClient({ apiKey: render.apiKey, workspaceId: render.workspaceId }),
+      store: renderDeployBodies,
+      advisoryLock,
     });
   };
   const buildAwsDeploy = (): DeployProvider =>

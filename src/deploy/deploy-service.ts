@@ -35,7 +35,7 @@ import { errMessage, reportFailure, swallow } from "../util/errors.ts";
 import { pgTextSafe } from "../util/text.ts";
 import { uuidSchema } from "../util/ids.ts";
 import { claimThenBind } from "../tenants/claim.ts";
-import { assertAppLabelFits } from "../tenants/settings.ts";
+import { assertAppLabelFits, tenantAppHandle } from "../tenants/settings.ts";
 import { createLiveEdits, type LiveEditSaved } from "./live-edits.ts";
 import { ambientTenant, type Tenant } from "../tenants/context.ts";
 
@@ -55,6 +55,7 @@ export interface RedeployInput {
 }
 
 export interface DeployInput extends RedeployInput {
+  preview?: boolean;
   ownerScopeId: ScopeId;
   createdBy: string;
   createdInScope?: ScopeId;
@@ -65,7 +66,9 @@ export interface DeployInput extends RedeployInput {
 }
 
 export type Reach =
-  { status: "ok"; id: string; endpoint: DeployEndpoint } | { status: "denied" } | { status: "not_found" };
+  | { status: "ok"; id: string; endpoint: DeployEndpoint; preview?: true }
+  | { status: "denied" }
+  | { status: "not_found" };
 
 type PublishedAppWithLiveEdit = PublishedApp & { liveEdit?: LiveEditSaved };
 
@@ -93,6 +96,7 @@ export interface SourceSaved {
 }
 
 export interface DeployOrUpdateInput {
+  preview?: boolean;
   ownerScopeId: ScopeId;
   createdBy: string;
   botActor?: boolean;
@@ -332,6 +336,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
   }
 
   const withAppEnv = async (d: PublishedApp, version: AppVersion): Promise<AppVersion> => {
+    if (d.preview) return version;
     const appEnv = await deps.appEnv?.(d);
     return appEnv && Object.keys(appEnv).length ? { ...version, env: { ...version.env, ...appEnv } } : version;
   };
@@ -523,6 +528,12 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     assertShareAllowed,
 
     async deploy(input) {
+      if (input.preview) {
+        if (!deps.provider.profile.previews || !deps.publicLinksAvailable || !tenantAppHandle())
+          throw new Error("App previews require Render and a configured app gateway");
+        if (input.alwaysOn || input.homeFiles?.length)
+          throw new Error("App previews use temporary storage and suspend when idle");
+      }
       if (input.name !== undefined) {
         validateName(input.name);
         if (await deps.deployStore.getByName(input.name)) throw new Error(`app name taken: ${input.name}`);
@@ -533,7 +544,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       assertAppSize(fileSizes(input.files), deps.provider.profile.maxAppBytes);
       const snapshotDir = await snapshotFiles(deps.deployDir, input.files);
       const homeDir = input.homeFiles?.length ? await snapshotFiles(deps.deployDir, input.homeFiles) : undefined;
-      const env = input.stampEnv ? { ...input.env, ...input.stampEnv } : input.env;
+      const env = !input.preview && input.stampEnv ? { ...input.env, ...input.stampEnv } : input.env;
       if (input.createdInScope && parseScopeId(input.createdInScope).kind === "channel") {
         await deps.acl.grant(ambientTenant(), {
           ownerScopeId: input.ownerScopeId,
@@ -552,6 +563,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         files: input.files,
         ...(homeDir ? { homeDir } : {}),
         ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.preview ? { preview: true } : {}),
         ...(input.createdInScope !== undefined ? { createdInScope: input.createdInScope } : {}),
         ...(env ? { env } : {}),
         ...(input.alwaysOn !== undefined ? { alwaysOn: input.alwaysOn } : {}),
@@ -575,11 +587,13 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       return withDeployLock(id, async () => {
         const before = await deps.deployStore.get(id);
         if (!before) throw new Error(`unknown app: ${id}`);
+        if (before.preview && (input.alwaysOn || input.homeFiles?.length))
+          throw new Error("App previews use temporary storage and suspend when idle");
         await withdrawLoanUnlessPublisher(before, input.actor);
         const current = currentVersionOf(before);
         assertAppSize(fileSizes(input.files), deps.provider.profile.maxAppBytes);
         const inherited = input.env ?? current?.env;
-        const env = input.stampEnv ? { ...inherited, ...input.stampEnv } : inherited;
+        const env = !before.preview && input.stampEnv ? { ...inherited, ...input.stampEnv } : inherited;
         if (
           current &&
           input.entrypoint === current.entrypoint &&
@@ -625,6 +639,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     async rollbackApp(id, version, options) {
       return withDeployLock(id, async () => {
         const before = await deps.deployStore.get(id);
+        if (before?.preview && options?.alwaysOn) throw new Error("App previews suspend when idle");
         if (before) await withdrawLoanUnlessPublisher(before, options?.actor);
         await deps.deployStore.deleteDraft(id);
         await deps.deployStore.setCurrentVersion(id, version);
@@ -742,6 +757,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       return withDeployLock(id, async () => {
         const d = await deps.deployStore.get(id);
         if (!d) throw new Error(`unknown app: ${id}`);
+        if (d.preview && alwaysOn) throw new Error("App previews suspend when idle");
         if (d.status === "running" && Boolean(d.alwaysOn) !== alwaysOn) await deps.provider.setAlwaysOn?.(d, alwaysOn);
         await deps.deployStore.setAlwaysOn(id, alwaysOn);
         recordAudit({
@@ -795,6 +811,8 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     async setAppConnectors(idOrName, connectors, actor) {
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
       if (!d) throw new DeployAccessError("not_found", `no such app: ${idOrName}`);
+      if (d.preview && connectors.length)
+        throw new DeployAccessError("forbidden", "App previews cannot borrow connectors");
       if (!samePerson(d.createdBy, actor.createdBy))
         throw new DeployAccessError(
           "forbidden",
@@ -828,6 +846,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     async setAppPublic(idOrName, isPublic, actor) {
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
       if (!d) throw new DeployAccessError("not_found", `no such app: ${idOrName}`);
+      if (d.preview && isPublic) throw new DeployAccessError("forbidden", "App previews require sign-in");
       await this.assertAppOwner(d, actor);
       if (isPublic && !(await externalSharingAllowed(d.ownerScopeId)))
         throw new DeployAccessError("external_sharing_disabled", EXTERNAL_APP_SHARING_OFF);
@@ -884,7 +903,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       const endpoint = await liveEndpoint(d);
       if (!endpoint) return { status: "not_found" };
       await deps.deployStore.touch(d.id, Date.now()).catch((e) => swallow("deploy reach touch", e));
-      return { status: "ok", id: d.id, endpoint };
+      return { status: "ok", id: d.id, endpoint, ...(d.preview ? { preview: true } : {}) };
     },
 
     async appLogs(idOrName, opts): Promise<string | null> {
@@ -980,8 +999,8 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       const result = await leaderLease.hold("deployments:reaper", async () => {
         if (deps.provider.profile.managedScaleToZero) return 0;
         let stopped = 0;
-        await eachRunning(async ({ id, alwaysOn, lastAccessAt, versions }) => {
-          if (alwaysOn || now - (lastAccessAt ?? versions.at(-1)?.createdAt ?? 0) < ttlMs) return;
+        await eachRunning(async ({ id, preview, alwaysOn, lastAccessAt, versions }) => {
+          if (preview || alwaysOn || now - (lastAccessAt ?? versions.at(-1)?.createdAt ?? 0) < ttlMs) return;
           await withDeployLock(id, async () => {
             const cur = await deps.deployStore.get(id);
             if (!cur || cur.status !== "running" || cur.alwaysOn) return;
@@ -1014,6 +1033,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         if (!existing) throw new Error(`no app named: ${input.renameFrom}`);
         if (!(await canManage(existing, caller, input.createdInScope)))
           throw new Error(`not authorized to manage app: ${input.renameFrom}`);
+        if (input.preview && !existing.preview) throw new Error("Use separate names for previews and published apps");
         const clash = await deps.deployStore.getByName(input.name);
         if (clash && clash.id !== existing.id) throw new Error(`app name taken: ${input.name}`);
         await deps.deployStore.setName(existing.id, input.name);
@@ -1047,6 +1067,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         if (!existing) throw new Error(`no app named: ${input.name}`);
         if (!(await canManage(existing, caller, input.createdInScope)))
           throw new Error(`not authorized to manage app: ${input.name}`);
+        if (input.preview && !existing.preview) throw new Error("Use separate names for previews and published apps");
         await applyAppSettings(existing.id);
         await this.rollbackApp(existing.id, input.rollbackTo, {
           actor: createdBy,
@@ -1063,6 +1084,8 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         }
         if (!(await personOrOwningBot(caller, async () => samePerson(existing.createdBy, caller.actorId))))
           throw new Error(`not authorized to manage app: ${input.name}`);
+        if (Boolean(existing.preview) !== Boolean(input.preview))
+          throw new Error("Use separate names for previews and published apps");
         const entrypoint = requiredEntrypoint(input.entrypoint, existing);
         await applyAppSettings(existing.id);
         const { liveEdit } = await this.redeploy(existing.id, {
@@ -1083,6 +1106,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         files,
         ...(input.homeFiles ? { homeFiles: input.homeFiles } : {}),
         ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(input.preview ? { preview: true } : {}),
         ...(input.createdInScope !== undefined ? { createdInScope: input.createdInScope } : {}),
         ...(input.env ? { env: input.env } : {}),
         ...(input.stampEnv ? { stampEnv: input.stampEnv } : {}),

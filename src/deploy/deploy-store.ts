@@ -94,6 +94,7 @@ export interface PublishedApp {
   currentVersion: number;
   status: AppStatus;
   endpoint: DeployEndpoint | null;
+  preview?: true;
 
   alwaysOn?: boolean;
   embedAncestors?: string[];
@@ -154,6 +155,7 @@ export interface DeployStore {
       name?: string;
       createdInScope?: ScopeId;
       alwaysOn?: boolean;
+      preview?: boolean;
       seed?: string;
       seedHash?: string;
     } & VersionInput,
@@ -328,6 +330,7 @@ export function createDeployStore(backing: DeployStoreBackings): DeployStore {
         ...(input.name ? { name: input.name } : {}),
         ...(input.createdInScope ? { createdInScope: input.createdInScope } : {}),
         ...(input.alwaysOn ? { alwaysOn: true } : {}),
+        ...(input.preview ? { preview: true } : {}),
         ...(input.seed ? { seed: input.seed } : {}),
         ...(input.seedHash ? { seedHash: input.seedHash } : {}),
         currentVersion: 1,

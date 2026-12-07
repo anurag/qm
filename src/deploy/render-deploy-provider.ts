@@ -23,6 +23,16 @@ export function renderGatewayToken(secret: string, expiresAtMs: number): string 
   return `${expiresAtMs}.${createHmac("sha256", secret).update(String(expiresAtMs)).digest("base64url")}`;
 }
 
+export function renderAppEndpoint(host: string, token: string): DeployEndpoint {
+  const expiresAtMs = Math.ceil((Date.now() + GATEWAY_TOKEN_TTL_MS) / GATEWAY_TOKEN_STEP_MS) * GATEWAY_TOKEN_STEP_MS;
+  return {
+    host,
+    port: 443,
+    tls: true,
+    proxyHeaders: { [RENDER_APP_AUTH_HEADER]: renderGatewayToken(token, expiresAtMs), connection: "close" },
+  };
+}
+
 interface Service {
   id: string;
   name: string;
@@ -56,6 +66,7 @@ export interface StoredRenderDeploy {
   deploymentId: string;
   appRegion: string;
   serviceId?: string;
+  sandboxId?: string;
   environmentId?: string;
   host?: string;
   token: string;
@@ -164,16 +175,6 @@ export function createRenderDeployProvider(opts: RenderDeployProviderOptions): D
     return url.hostname;
   }
 
-  function endpoint(host: string, token: string): DeployEndpoint {
-    const expiresAtMs = Math.ceil((Date.now() + GATEWAY_TOKEN_TTL_MS) / GATEWAY_TOKEN_STEP_MS) * GATEWAY_TOKEN_STEP_MS;
-    return {
-      host,
-      port: 443,
-      tls: true,
-      proxyHeaders: { [RENDER_APP_AUTH_HEADER]: renderGatewayToken(token, expiresAtMs), connection: "close" },
-    };
-  }
-
   async function probe(address: DeployEndpoint): Promise<Response> {
     const response = await fetchImpl(`https://${address.host}:${address.port}/__qm_ready`, {
       headers: address.proxyHeaders,
@@ -275,7 +276,7 @@ export function createRenderDeployProvider(opts: RenderDeployProviderOptions): D
           throw new Error(`Render deploy ${deploy.id} ${deploy.status}`);
         }
         if (deploy?.status === "live") {
-          const address = endpoint(hostOf(service), record.token);
+          const address = renderAppEndpoint(hostOf(service), record.token);
           const response = await probe(address).catch((error: unknown) => {
             probeFailure = error;
             return undefined;
@@ -317,13 +318,13 @@ export function createRenderDeployProvider(opts: RenderDeployProviderOptions): D
     } catch (error) {
       if (!record.host) throw error;
       swallow("render-deploy: check the app service", error);
-      return endpoint(record.host, record.token);
+      return renderAppEndpoint(record.host, record.token);
     }
     service ??= await byName(publishedApp, record);
     if (!service || service.suspended === "suspended") return null;
     const host = hostOf(service);
     if (host !== record.host) await opts.store.merge(publishedApp.id, { host });
-    return endpoint(host, record.token);
+    return renderAppEndpoint(host, record.token);
   }
 
   async function idle(service: Service): Promise<void> {
@@ -365,7 +366,7 @@ export function createRenderDeployProvider(opts: RenderDeployProviderOptions): D
         record = { ...record, host };
         await save(record);
       }
-      return endpoint(host, record.token);
+      return renderAppEndpoint(host, record.token);
     }
     const source = { repo: opts.source.repo, branch: opts.source.branch, rootDir: "", autoDeploy: "no" };
     const runtime = {

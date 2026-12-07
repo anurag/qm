@@ -38,6 +38,11 @@ import { PROJECT_ICON_HINT, validProjectIcon } from "../../projects/project-stor
 import { EMBED_ANCESTORS_HINT, parseEmbedAncestors } from "../../deploy/embed-ancestors.ts";
 import { proxyHeaders } from "../../util/http-proxy.ts";
 import { relayWebSocket } from "../../../plugins/chassis/src/websocket-relay.ts";
+import {
+  PREVIEW_WEBSOCKET_CLIENT,
+  PREVIEW_WEBSOCKET_PATH,
+  relayPreviewWebSocket,
+} from "../../deploy/preview-websocket.ts";
 import { appGitParts, isAppGitRoute } from "../../../plugins/chassis/src/app-git.ts";
 
 function appProxyAgent(port?: number): { agent?: SocksProxyAgent } {
@@ -69,6 +74,7 @@ function isDeployInput(b: unknown): b is DeployInput {
     typeof b.createdBy === "string" &&
     (b.createdInScope === undefined || typeof b.createdInScope === "string") &&
     (b.thumbnail === undefined || typeof b.thumbnail === "string") &&
+    (b.preview === undefined || typeof b.preview === "boolean") &&
     isRedeployInput(b)
   );
 }
@@ -570,7 +576,8 @@ async function proxyReach(
       timeoutMs: deps.deployDialTimeoutMs ?? CONFIG_DEFAULTS.deployDialTimeoutMs,
       ...appProxyAgent(reach.endpoint.socksProxyPort),
     };
-    relayWebSocket(res, ctx.upgrade, target, "deployment-websocket");
+    if (reach.preview) relayPreviewWebSocket(req, res, ctx.upgrade, target);
+    else relayWebSocket(res, ctx.upgrade, target, "deployment-websocket");
     return;
   }
   if (/(?:^|,)\s*chunked\s*$/i.test(String(req.headers["transfer-encoding"] ?? ""))) {
@@ -924,7 +931,8 @@ export async function proxyAppSubdomain(ctx: BaseCtx): Promise<boolean> {
   const bareApp = url.searchParams.get("__qm_no_shell") === "1";
   url.searchParams.delete("__qm_no_shell");
   const isTopDocument = String(req.headers["sec-fetch-dest"] ?? "") === "document";
-  const isShellRequest = pathname.startsWith(APP_SHELL_PATH_PREFIX);
+  const previewSocketClient = publishedApp?.preview && pathname === PREVIEW_WEBSOCKET_PATH && !ctx.upgrade;
+  const isShellRequest = pathname.startsWith(APP_SHELL_PATH_PREFIX) && !previewSocketClient;
   const canManage = sub && !session?.appOnly ? await app.canManageApp(slug, { actorId: sub }) : false;
   let authenticatedPermission: Permission | null = null;
   if (sub && publishedApp) {
@@ -964,7 +972,13 @@ export async function proxyAppSubdomain(ctx: BaseCtx): Promise<boolean> {
       })
       .catch(reportFailureAs("app page view log", undefined, publishedApp.id));
   };
-  if (ctx.method === "GET" && ((!bareApp && isTopDocument) || isShellRequest) && canManage && loginUrl) {
+  if (
+    ctx.method === "GET" &&
+    !previewSocketClient &&
+    ((!bareApp && isTopDocument) || isShellRequest) &&
+    canManage &&
+    loginUrl
+  ) {
     if (signInAttempted) {
       cleanUrlRedirect();
       return true;
@@ -1059,6 +1073,11 @@ export async function proxyAppSubdomain(ctx: BaseCtx): Promise<boolean> {
   }
   if (reach.status === "ok" && signInAttempted && ctx.method === "GET") {
     cleanUrlRedirect();
+    return true;
+  }
+  if (reach.status === "ok" && previewSocketClient && ctx.method === "GET") {
+    res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "private, no-cache" });
+    res.end(PREVIEW_WEBSOCKET_CLIENT);
     return true;
   }
   if (reach.status === "ok") {

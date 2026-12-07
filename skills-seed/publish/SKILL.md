@@ -55,6 +55,16 @@ apps({ action: "publish", renameFrom: "s-1176-p-5050", name: "status-board" })
 
 `apps` action `publish` returns `{ id, name, version, url, dataDir? }` — give the user the full absolute `url`, whose path is `/d/<name>/`.
 
+For a stateless Render preview, pass `preview: true` and use a separate name such as
+`status-board-preview`. Keep `preview: true` on updates to that name. The preview
+uses the signed-in app gateway and wakes on demand. Publish the durable app under
+its own name with the regular publish call.
+
+Preview apps that use WebSockets can import `connectPreviewWebSocket` from
+`/__claw__/preview-websocket.js`. Pass the app's same-origin socket path and listen
+for `open` to resubscribe after each connection. Send only while `readyState` is
+`WebSocket.OPEN`.
+
 ## Thumbnail
 
 On the first publish, pass `thumbnail`: a self-contained HTML document rendered in a fixed

@@ -21,6 +21,7 @@ const TRANSFER_TIMEOUT_MS = 300_000;
 const CLEANUP_TIMEOUT_MS = 5_000;
 const CHECKPOINT_SETTLE_MS = 180_000;
 const SANDBOX_START_MS = 180_000;
+const START_POLL_INTERVAL_MS = 500;
 const STALE_SCRIPT_MINUTES = 5;
 const LIST_PAGE_SIZE = 100;
 const LIVE_STATUSES = ["creating", "running", "suspending", "suspended", "resuming"] as const;
@@ -52,6 +53,9 @@ interface RenderCreateOptions {
   snapshotId?: string;
   image?: string;
   lifetimeSec: number;
+  plan?: "1c-2g" | "2c-4g";
+  idleTimeoutSeconds?: number;
+  exposePort?: number;
   egressAllowlist?: string[];
   onCreated?: (sandboxId: string) => Promise<void>;
 }
@@ -96,7 +100,12 @@ export interface SdkRenderClientOptions {
   workspaceId: string;
 }
 
-export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderClient {
+export interface RenderPreviewClient extends RenderClient {
+  publicUrl(sandboxId: string, port: number): Promise<string>;
+  wake(sandboxId: string): Promise<void>;
+}
+
+export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPreviewClient {
   const api = new Render({ token: opts.apiKey, ownerId: opts.workspaceId }).sandboxes;
   const normalizeInfo = (value: Awaited<ReturnType<typeof api.create>>): RenderSandboxInfo => ({
     id: value.id,
@@ -218,7 +227,17 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderClien
     }
   };
   return {
-    async create({ name, snapshotId, image, lifetimeSec, egressAllowlist, onCreated }) {
+    async create({
+      name,
+      snapshotId,
+      image,
+      lifetimeSec,
+      plan,
+      idleTimeoutSeconds,
+      exposePort,
+      egressAllowlist,
+      onCreated,
+    }) {
       let source: { snapshotId: string } | { image: string } | Record<string, never> = {};
       if (snapshotId) source = { snapshotId };
       else if (image) source = { image };
@@ -226,9 +245,10 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderClien
       const created = await retryOperation(
         () =>
           api.create({
-            plan: RENDER_SANDBOX_PLAN,
+            plan: plan ?? RENDER_SANDBOX_PLAN,
             timeoutSeconds: lifetimeSec,
-            idleTimeoutSeconds: 0,
+            idleTimeoutSeconds: idleTimeoutSeconds ?? 0,
+            ...(exposePort === undefined ? {} : { exposePorts: [exposePort] }),
             networkPolicy: egressAllowlist
               ? { type: "allow-list", rules: egressAllowlist.map((domain) => ({ domain })) }
               : { type: "allow-all" },
@@ -247,7 +267,12 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderClien
         await onCreated?.(created.id);
         return normalizeInfo(
           await retryOperation(
-            (signal) => api.waitUntilRunning(created.id, { timeoutMs: SANDBOX_START_MS, signal }),
+            (signal) =>
+              api.waitUntilRunning(created.id, {
+                timeoutMs: SANDBOX_START_MS,
+                intervalMs: START_POLL_INTERVAL_MS,
+                signal,
+              }),
             "idempotent",
             { ...sdkErrors, timeoutMs: SANDBOX_START_MS + CONTROL_TIMEOUT_MS },
           ),
@@ -289,6 +314,18 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderClien
       };
     },
     get,
+    async publicUrl(sandboxId, port) {
+      return (
+        await retryOperation(() => api.ports.get({ sandboxId, port }), "idempotent", {
+          ...sdkErrors,
+          timeoutMs: CONTROL_TIMEOUT_MS,
+        })
+      ).url;
+    },
+    async wake(sandboxId) {
+      const result = await exec(sandboxId, "true", AbortSignal.timeout(CONTROL_TIMEOUT_MS));
+      if (result.exitCode !== 0) throw new Error(`Render could not wake sandbox ${sandboxId}: ${result.stderr}`);
+    },
     async listLive(name) {
       const listed: RenderListedSandbox[] = [];
       for (let cursor: string | undefined; ;) {

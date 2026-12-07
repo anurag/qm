@@ -93,6 +93,7 @@ export async function runRenderApp({
   appPort = 8081,
   shutdownGraceMs = SHUTDOWN_GRACE_MS,
   readinessSweepMs = READINESS_SWEEP_MS,
+  preview = false,
 } = {}) {
   const gatewayToken = env.QM_RENDER_APP_TOKEN;
   if (typeof gatewayToken !== "string" || !/^[a-zA-Z0-9_-]{43}$/.test(gatewayToken))
@@ -101,18 +102,23 @@ export async function runRenderApp({
   if (typeof manifest.readinessNonce !== "string" || !/^[a-zA-Z0-9_-]{43}$/.test(manifest.readinessNonce))
     throw new Error("Invalid Render app readiness nonce");
   const privileged = process.getuid?.() === 0;
-  if (!privileged && manifestPath.startsWith("/etc/secrets/"))
+  if (!privileged && (preview || manifestPath.startsWith("/etc/secrets/")))
     throw new Error("Render app runner must start as root to run the app as its own user");
   if (privileged) {
     const secret = await stat(manifestPath);
     if (secret.mode & 0o004 || secret.uid === APP_UID || (secret.mode & 0o040 && secret.gid === APP_GID))
       throw new Error(`Render app runner refuses a manifest the app user can read: ${manifestPath}`);
   }
-  const entrypoint = await prepareRenderApp(manifestPath, appDir, env);
+  const entrypoint = preview ? manifest.entrypoint : await prepareRenderApp(manifestPath, appDir, env);
   const appEnv = { ...env, ...manifest.runtimeEnv, PORT: String(appPort), DATA_DIR: dataDir };
   delete appEnv.QM_RENDER_APP_TOKEN;
+  if (preview) delete appEnv.DATA_DIR;
   if (privileged) {
-    appEnv.HOME = "/home/app";
+    if (preview) {
+      await mkdir(dataDir, { recursive: true });
+      await lchown(dataDir, APP_UID, APP_GID);
+    }
+    appEnv.HOME = preview ? dataDir : "/home/app";
     appEnv.USER = "app";
     appEnv.LOGNAME = "app";
     const own = async (dir) => {
@@ -159,11 +165,12 @@ export async function runRenderApp({
   });
   let sqliteBackup;
   try {
-    sqliteBackup = await startSqliteBackup({
-      dataDir,
-      env: { ...env, ...manifest.storageEnv },
-      ...(privileged ? { uid: APP_UID, gid: APP_GID } : {}),
-    });
+    if (!preview)
+      sqliteBackup = await startSqliteBackup({
+        dataDir,
+        env: { ...env, ...manifest.storageEnv },
+        ...(privileged ? { uid: APP_UID, gid: APP_GID } : {}),
+      });
   } catch (error) {
     await new Promise((done) => server.close(done));
     throw error;
@@ -226,7 +233,7 @@ export async function runRenderApp({
   try {
     const deadline = Date.now() + 90_000;
     while (true) {
-      sqliteBackup.assertRunning();
+      sqliteBackup?.assertRunning();
       if (spawnError) throw new Error(`Render app could not start: ${spawnError.message}`);
       if (child.exitCode !== null || child.signalCode !== null)
         throw new Error(`Render app exited before it was ready (${child.signalCode ?? child.exitCode})`);
@@ -243,12 +250,9 @@ export async function runRenderApp({
       } else if (++missed >= READINESS_MISSES) appReady = false;
     }, readinessSweepMs);
     sweep.unref();
-    return await Promise.race([
-      completion,
-      sqliteBackup.exited.then((error) => {
-        throw error;
-      }),
-    ]);
+    return await (sqliteBackup
+      ? Promise.race([completion, sqliteBackup.exited.then((error) => Promise.reject(error))])
+      : completion);
   } catch (error) {
     failure = error;
     throw error;
@@ -259,7 +263,7 @@ export async function runRenderApp({
     clearTimeout(shutdownTimer);
     process.off("SIGTERM", term);
     process.off("SIGINT", interrupt);
-    await sqliteBackup.stop().catch((error) => {
+    await sqliteBackup?.stop().catch((error) => {
       if (failure)
         throw new AggregateError([failure, error], `${failure.message}; backup shutdown failed: ${error.message}`);
       throw error;

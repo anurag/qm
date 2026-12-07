@@ -4,6 +4,7 @@ export type { DeployEndpoint };
 
 export interface DeployProfile {
   managedScaleToZero: boolean;
+  previews?: true;
   dataDir?: string;
   maxAppBytes?: number;
 }

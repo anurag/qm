@@ -130,6 +130,7 @@ export interface AppView {
   currentVersion: number;
   appliedVersion?: number;
   status: PublishedApp["status"];
+  preview?: true;
   alwaysOn?: boolean;
   embedAncestors?: string[];
   thumbnailAt?: number;
@@ -165,6 +166,7 @@ export function appView(d: PublishedApp): AppView {
     currentVersion: d.currentVersion,
     ...(d.appliedVersion !== undefined ? { appliedVersion: d.appliedVersion } : {}),
     status: d.status,
+    ...(d.preview ? { preview: true } : {}),
     ...(d.alwaysOn ? { alwaysOn: true } : {}),
     ...(d.embedAncestors?.length ? { embedAncestors: d.embedAncestors } : {}),
     ...(d.thumbnailAt !== undefined ? { thumbnailAt: d.thumbnailAt } : {}),

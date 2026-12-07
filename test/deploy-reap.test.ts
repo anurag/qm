@@ -87,3 +87,19 @@ test("unmanaged provider: an always-on app is never reaped", async () => {
   assert.equal(stopped, 0);
   assert.equal((await deployStore.get(d.id))!.status, "running");
 });
+
+test("an idle preview retains its gateway endpoint for provider-managed wake", async () => {
+  const { deploy, deployStore } = svc(false);
+  const preview = await deployStore.create({
+    preview: true,
+    ownerScopeId: scopeId("personal", "U1"),
+    createdBy: "U1",
+    entrypoint: "x",
+    snapshotDir: "/unused",
+  });
+  const endpoint = { host: "preview.test", port: 443, tls: true };
+  await deployStore.setStatus(preview.id, "running");
+  await deployStore.setEndpoint(preview.id, endpoint);
+  assert.equal(await deploy.reapIdleApps(60_000, future), 0);
+  assert.deepEqual((await deployStore.get(preview.id))?.endpoint, endpoint);
+});

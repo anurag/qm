@@ -108,6 +108,7 @@ import { createPlaygroundArtifact, type PlaygroundArtifact } from "../playground
 import { DESKTOP_UNAVAILABLE_TEXT, type DesktopCall } from "../surfaces/desktop-calls.ts";
 
 export interface PublishInput {
+  preview?: boolean;
   dir?: string;
   entrypoint?: string;
   name?: string;
@@ -132,6 +133,7 @@ export interface PublishAudienceDescriptor {
 }
 
 interface PublishResult {
+  preview?: true;
   id: string;
   name?: string;
   version: number;
@@ -1166,14 +1168,15 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
       if (effectiveEntrypoint && files.length === 0) {
         throw new Error(`publish: no files found under ${input.dir ?? "."} - nothing to deploy`);
       }
-      const authEnv = effectiveEntrypoint
-        ? Object.assign(
-            {},
-            ...(deps.layerAuth?.splitEnvTemplates ?? []).map((template) =>
-              interpolateSplitEnv(template, { actingSlackUserId: deps.actingSlackUserId }),
-            ),
-          )
-        : {};
+      const authEnv =
+        effectiveEntrypoint && !input.preview
+          ? Object.assign(
+              {},
+              ...(deps.layerAuth?.splitEnvTemplates ?? []).map((template) =>
+                interpolateSplitEnv(template, { actingSlackUserId: deps.actingSlackUserId }),
+              ),
+            )
+          : {};
 
       const d = await deps.deploy.deployOrUpdate({
         ownerScopeId: owner,
@@ -1181,6 +1184,7 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
         botActor: deps.botActor,
         createdInScope,
         files,
+        ...(input.preview !== undefined ? { preview: input.preview } : {}),
         ...(input.entrypoint ? { entrypoint: input.entrypoint } : {}),
         ...(input.name !== undefined ? { name: input.name } : {}),
         ...(input.renameFrom !== undefined ? { renameFrom: input.renameFrom } : {}),
@@ -1201,12 +1205,13 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
         deps.deploy.appUrl?.(d) ??
         appUrlOf(d, { sharedWebUrl: deps.publicWebUrl, appsDomain: undefined }) ??
         `/d/${ref}/`;
-      const dataDir = effectiveEntrypoint ? deps.deploy.providerProfile?.dataDir : undefined;
+      const dataDir = effectiveEntrypoint && !d.preview ? deps.deploy.providerProfile?.dataDir : undefined;
       return {
         id: d.id,
         ...(d.name ? { name: d.name } : {}),
         version: d.currentVersion,
         url,
+        ...(d.preview ? { preview: true } : {}),
         audience,
         ...(dataDir ? { dataDir } : {}),
         ...(d.alwaysOn ? { alwaysOn: true } : {}),

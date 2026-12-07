@@ -1,0 +1,131 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import WebSocket, { WebSocketServer } from "ws";
+import { responseOnSocket } from "../plugins/chassis/src/websocket-relay.ts";
+import { relayPreviewWebSocket } from "../src/deploy/preview-websocket.ts";
+import type { StoredRenderDeploy } from "../src/deploy/render-deploy-provider.ts";
+import { withRenderPreviews } from "../src/deploy/render-preview.ts";
+import { parseTar } from "../src/sandbox/tar.ts";
+import { createFakeRender, fakeApp } from "./support/fake-render.ts";
+import { testAdvisoryLock, testMap } from "./support/test-database.ts";
+
+test("Render previews reattach after core restart, wake once, and leave regular apps on the published provider", async (t) => {
+  const fake = createFakeRender();
+  const snapshotDir = await mkdtemp(join(tmpdir(), "render-preview-source-"));
+  t.after(async () => {
+    fake.cleanup();
+    await rm(snapshotDir, { recursive: true, force: true });
+  });
+  await writeFile(join(snapshotDir, "app.txt"), "preview content");
+  const store = testMap<StoredRenderDeploy>();
+  const lock = testAdvisoryLock();
+  const version = { version: 1, createdAt: Date.now(), entrypoint: "node app.js", snapshotDir };
+  const preview = { ...fakeApp([version]), preview: true as const };
+  const production = fakeApp([version]);
+  let published = 0;
+  let wakes = 0;
+  let nonce = "";
+  let id = "";
+  const provider = () =>
+    withRenderPreviews(
+      {
+        profile: { managedScaleToZero: false },
+        async apply() {
+          published++;
+          return { host: "web-service.test", port: 443, tls: true };
+        },
+        async destroy() {},
+      },
+      {
+        store,
+        advisoryLock: lock,
+        client: {
+          ...fake.client,
+          async publicUrl(sandboxId) {
+            id = sandboxId;
+            return "https://preview.test/";
+          },
+          async writeFileBytes(_id, _path, bytes) {
+            const files = await parseTar(bytes);
+            nonce = JSON.parse(files.find(({ path }) => path === "app.json")!.data.toString()).readinessNonce;
+            assert.equal(files.find(({ path }) => path === "app/app.txt")?.data.toString(), "preview content");
+          },
+          async runScript() {
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+          async wake(sandboxId) {
+            wakes++;
+            fake.sandboxes.get(sandboxId)!.status = "running";
+          },
+        },
+      },
+    );
+  t.mock.method(globalThis, "fetch", async () =>
+    fake.sandboxes.get(id)?.status === "running"
+      ? new Response(null, { status: 204, headers: { "x-qm-render-app-ready": nonce } })
+      : new Response(null, { status: 503 }),
+  );
+  assert.equal((await provider().apply(production, version)).host, "web-service.test");
+  assert.equal((await provider().apply(preview, version)).host, "preview.test");
+  fake.sandboxes.get(id)!.status = "suspended";
+  const restarted = provider();
+  const result = await Promise.all([
+    restarted.resolveEndpoint!(preview, version),
+    restarted.resolveEndpoint!(preview, version),
+  ]);
+  assert.deepEqual(
+    result.map((address) => address?.host),
+    ["preview.test", "preview.test"],
+  );
+  assert.equal(wakes, 1);
+  assert.equal(published, 1);
+  await restarted.destroy(preview);
+  assert.deepEqual(fake.terminated, [id]);
+  assert.equal(await store.get(preview.id), null);
+});
+
+test("preview heartbeat closes a stale socket with a reconnect signal and relays a fresh socket", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const upstream = new WebSocketServer({ port: 0, autoPong: false });
+  upstream.on("connection", (socket) => socket.on("message", (value) => socket.send(String(value))));
+  await once(upstream, "listening");
+  const server = createServer();
+  server.on("upgrade", (req, socket, head) =>
+    relayPreviewWebSocket(
+      req,
+      responseOnSocket(req, socket)!,
+      { socket, head },
+      {
+        hostname: "127.0.0.1",
+        port: (upstream.address() as AddressInfo).port,
+        tls: false,
+        path: "/socket",
+        headers: {},
+      },
+    ),
+  );
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => {
+    upstream.close();
+    server.close();
+  });
+  const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/socket`;
+  const first = new WebSocket(url);
+  t.after(() => first.terminate());
+  await once(first, "open");
+  const stale = once(first, "close");
+  t.mock.timers.tick(20_000);
+  assert.equal((await stale)[0], 1012);
+  const second = new WebSocket(url);
+  t.after(() => second.terminate());
+  await once(second, "open");
+  const reply = once(second, "message");
+  second.send("reconnected");
+  assert.equal(String((await reply)[0]), "reconnected");
+});
