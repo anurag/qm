@@ -3,6 +3,8 @@ import {
   Render,
   type SandboxSnapshotKind,
   SandboxEndedError,
+  SandboxImageNotFoundError,
+  SandboxNotFoundError,
   SandboxSnapshotFailedError,
   SandboxSnapshotNotFoundError,
   SandboxSnapshotWaitTimeoutError,
@@ -53,7 +55,7 @@ interface RenderCreateOptions {
   name?: string;
   snapshotId?: string;
   image?: string;
-  lifetimeSec: number;
+  lifetimeSec?: number;
   plan?: "1c-2g" | "2c-4g";
   idleTimeoutSeconds?: number;
   exposePort?: number;
@@ -65,7 +67,6 @@ export interface RenderSnapshot {
   id: string;
   sandboxGroupId: string;
   status: "creating" | "available" | "failed";
-  expiresAtMs: number;
   capturedAtMs?: number;
   error?: string;
 }
@@ -80,9 +81,11 @@ export interface RenderImage {
 export interface RenderClient {
   create(options: RenderCreateOptions): Promise<RenderSandboxInfo>;
   importImage(source: string, name: string): Promise<RenderImage>;
+  deleteImage(name: string, sourceDigest: string): Promise<void>;
   get(sandboxId: string): Promise<RenderLiveSandbox | null>;
   listLive(name: string): Promise<RenderListedSandbox[]>;
   terminate(sandboxId: string): Promise<void>;
+  suspend(sandboxId: string): Promise<void>;
   runScript(
     sandboxId: string,
     script: string,
@@ -114,20 +117,40 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPrevi
   const normalizeInfo = (value: Awaited<ReturnType<typeof api.create>>): RenderSandboxInfo => ({
     id: value.id,
     status: value.status,
-    expiresAtMs: Date.parse(value.createdAt) + value.timeoutSeconds * 1000,
+    expiresAtMs: value.timeoutSeconds ? Date.parse(value.createdAt) + value.timeoutSeconds * 1000 : Infinity,
   });
   const normalizeSnapshot = (value: Awaited<ReturnType<typeof api.snapshots.create>>): RenderSnapshot => ({
     id: value.id,
     sandboxGroupId: value.sandboxGroupId,
     status: value.status,
-    expiresAtMs: Date.parse(value.expiresAt),
     ...(value.capturedAt ? { capturedAtMs: Date.parse(value.capturedAt) } : {}),
     ...(value.error ? { error: value.error } : {}),
   });
-  const isMissing = (error: unknown): boolean => error instanceof ClientError && error.statusCode === 404;
+  const listAll = async <T extends { cursor: string }>(
+    page: (after: { cursor?: string }) => Promise<T[]>,
+  ): Promise<T[]> => {
+    const listed: T[] = [];
+    for (let cursor: string | undefined; ;) {
+      const after = cursor ? { cursor } : {};
+      const entries = await retryOperation(() => page(after), "idempotent", {
+        ...sdkErrors,
+        timeoutMs: CONTROL_TIMEOUT_MS,
+      });
+      listed.push(...entries);
+      if (entries.length < LIST_PAGE_SIZE) return listed;
+      cursor = entries.at(-1)!.cursor;
+    }
+  };
+  const listGroups = () =>
+    retryOperation(() => api.listGroups(), "idempotent", { ...sdkErrors, timeoutMs: CONTROL_TIMEOUT_MS });
+  const defaultGroupId = (groups: Awaited<ReturnType<typeof listGroups>>): string => {
+    const id = groups.find((entry) => entry.sandboxGroup.isDefault)?.sandboxGroup.id;
+    if (!id) throw new Error("Render workspace has no default sandbox group; set one in the Render dashboard");
+    return id;
+  };
   const get = async (sandboxId: string): Promise<RenderLiveSandbox | null> => {
     try {
-      const value = await retryOperation(() => api.get(sandboxId), "idempotent", {
+      const value = await retryOperation((signal) => api.get(sandboxId, undefined, signal), "idempotent", {
         ...sdkErrors,
         timeoutMs: CONTROL_TIMEOUT_MS,
       });
@@ -137,7 +160,7 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPrevi
         ...(type === "allow-all" ? {} : { egressAllowlist: (rules ?? []).map((rule) => rule.domain.toLowerCase()) }),
       };
     } catch (error) {
-      if (isMissing(error)) return null;
+      if (error instanceof SandboxNotFoundError) return null;
       throw error;
     }
   };
@@ -148,7 +171,7 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPrevi
         timeoutMs: CONTROL_TIMEOUT_MS,
       });
     } catch (error) {
-      if (!isMissing(error)) throw error;
+      if (!(error instanceof SandboxNotFoundError)) throw error;
     }
   };
   const exec = (sandboxId: string, command: string, signal?: AbortSignal) => {
@@ -156,9 +179,7 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPrevi
     return signal ? withAbort(result, signal) : result();
   };
   const importImage = async (source: string, name: string) => {
-    const groups = () =>
-      retryOperation(() => api.listGroups(), "idempotent", { ...sdkErrors, timeoutMs: CONTROL_TIMEOUT_MS });
-    let listed = await groups();
+    let listed = await listGroups();
     if (!listed.length) {
       await retryOperation(
         () =>
@@ -168,11 +189,9 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPrevi
         "idempotent",
         { ...sdkErrors, timeoutMs: CONTROL_TIMEOUT_MS },
       );
-      listed = await groups();
+      listed = await listGroups();
     }
-    const sandboxGroupId = listed.find((entry) => entry.sandboxGroup.isDefault)?.sandboxGroup.id;
-    if (!sandboxGroupId)
-      throw new Error("Render workspace has no default sandbox group; set one in the Render dashboard");
+    const sandboxGroupId = defaultGroupId(listed);
     return retryOperation(() => api.images.import({ sandboxGroupId, name, source }), "idempotent", {
       ...sdkErrors,
       timeoutMs: SUBMIT_TIMEOUT_MS,
@@ -181,7 +200,7 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPrevi
   const getSnapshot = async (snapshot: RenderSnapshot): Promise<RenderSnapshot> =>
     normalizeSnapshot(
       await retryOperation(
-        () => api.snapshots.get({ sandboxGroupId: snapshot.sandboxGroupId, snapshotId: snapshot.id }),
+        (signal) => api.snapshots.get({ sandboxGroupId: snapshot.sandboxGroupId, snapshotId: snapshot.id }, signal),
         "idempotent",
         { ...sdkErrors, timeoutMs: CONTROL_TIMEOUT_MS },
       ),
@@ -275,7 +294,7 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPrevi
         () =>
           api.create({
             plan: plan ?? RENDER_SANDBOX_PLAN,
-            timeoutSeconds: lifetimeSec,
+            timeoutSeconds: lifetimeSec ?? 0,
             idleTimeoutSeconds: idleTimeoutSeconds ?? 0,
             ...(exposePort === undefined ? {} : { exposePorts: [exposePort] }),
             networkPolicy: egressAllowlist
@@ -336,7 +355,6 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPrevi
     async writeBundle(sandboxId, destination, archive) {
       await api.upload(sandboxId, destination, archive, undefined, { contentType: "application/x-tar" });
     },
-    get,
     async publicUrl(sandboxId, port) {
       return (
         await retryOperation(() => api.ports.get({ sandboxId, port }), "idempotent", {
@@ -349,22 +367,35 @@ export function createSdkRenderClient(opts: SdkRenderClientOptions): RenderPrevi
       const result = await exec(sandboxId, "true", AbortSignal.timeout(CONTROL_TIMEOUT_MS));
       if (result.exitCode !== 0) throw new Error(`Render could not wake sandbox ${sandboxId}: ${result.stderr}`);
     },
-    async listLive(name) {
-      const listed: RenderListedSandbox[] = [];
-      for (let cursor: string | undefined; ;) {
-        const after = cursor ? { cursor } : {};
-        const page = await retryOperation(
-          () => api.list({ name, status: [...LIVE_STATUSES], limit: LIST_PAGE_SIZE, ...after }),
+    async deleteImage(name, sourceDigest) {
+      const sandboxGroupId = defaultGroupId(await listGroups());
+      const versions = await listAll((after) =>
+        api.images.list({ sandboxGroupId, name, limit: LIST_PAGE_SIZE, ...after }),
+      );
+      for (const { image } of versions.filter((entry) => entry.image.sourceDigest === sourceDigest))
+        await retryOperation(
+          () =>
+            api.images.delete({ sandboxGroupId, imageId: image.id }).catch((error: unknown) => {
+              if (!(error instanceof SandboxImageNotFoundError)) throw error;
+            }),
           "idempotent",
           { ...sdkErrors, timeoutMs: CONTROL_TIMEOUT_MS },
         );
-        for (const entry of page)
-          listed.push({ id: entry.sandbox.id, createdAtMs: Date.parse(entry.sandbox.createdAt) });
-        if (page.length < LIST_PAGE_SIZE) return listed;
-        cursor = page.at(-1)!.cursor;
-      }
+    },
+    get,
+    async listLive(name) {
+      const listed = await listAll((after) =>
+        api.list({ name, status: [...LIVE_STATUSES], limit: LIST_PAGE_SIZE, ...after }),
+      );
+      return listed.map((entry) => ({ id: entry.sandbox.id, createdAtMs: Date.parse(entry.sandbox.createdAt) }));
     },
     terminate,
+    async suspend(sandboxId) {
+      await retryOperation(() => api.suspend(sandboxId), "idempotent", {
+        ...sdkErrors,
+        timeoutMs: CONTROL_TIMEOUT_MS,
+      });
+    },
     runScript,
     async readFileBytes(sandboxId, absPath) {
       const exists = await exec(sandboxId, `test -f ${shq(absPath)}`, AbortSignal.timeout(CONTROL_TIMEOUT_MS));

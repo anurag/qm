@@ -37,6 +37,7 @@ import {
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
 import { CONFIG_DEFAULTS, type Config } from "../config.ts";
+import { currentModelRequestContext } from "../model/request-context.ts";
 import type { ConversationTurn, StopScope } from "../types.ts";
 import type { Item } from "../sessions/items.ts";
 import type { LlmCallUsage } from "../sessions/session-store.ts";
@@ -131,6 +132,7 @@ import {
 import {
   EMPTY_ENDING_MIN_BUDGET_MS,
   emptyEndingNote,
+  createTurnClock,
   raceTurnWallClock,
   wallClockTurnFailure,
   type TurnWallClockOutcome,
@@ -359,7 +361,7 @@ export function createAgent(opts?: AgentOptions): Agent {
   const baseModelId = routes.baseModelId;
   const servable = routes.servable;
   const sessionRoute = routes.session;
-  const utilityRoute = routes.utility;
+  const utilityRoute = (modelId?: string) => routes.utility(modelId, currentModelRequestContext().personalKeys);
   const fallbackRoute = routes.fallback;
   const tempDirPrefix = opts?.tempDirPrefix ?? "pi";
   const captureRequests = opts?.captureRequests ?? true;
@@ -627,7 +629,7 @@ export function createAgent(opts?: AgentOptions): Agent {
         let wallClock!: TurnWallClockOutcome;
         const messagesBefore = entry.agentSession.messages.length;
         entry.ref.goalRecentWork = () => piGoalWork(entry.agentSession.messages.slice(-80));
-        entry.ref.repoGuidesShown = entry.ref.repoCheckpoints = undefined;
+        entry.ref.repoGuidesShown = entry.ref.repoCheckpoints = entry.ref.codingSkillShown = undefined;
         entry.ref.guideInContext = (id) =>
           entry.agentSession.messages.some((m) => {
             const guides = (m as { details?: { guides?: unknown } }).details?.guides;
@@ -747,6 +749,7 @@ export function createAgent(opts?: AgentOptions): Agent {
           promptStart,
           turnWallClockMs,
         });
+        entry.ref.turnClock = createTurnClock({ startedAt: promptStart, timeLeftMs: floorCap.timeLeftMs });
         const raceCapMs = floorCap.raceCapMs;
         const roomToReprompt = () => turnWallClockMs <= 0 || raceCapMs() >= EMPTY_ENDING_MIN_BUDGET_MS;
         const reprompt = (note: string) =>

@@ -75,7 +75,7 @@ import type { Tenant } from "../../tenants/context.ts";
 
 export interface OrchestratorInput extends Omit<
   TurnRequest,
-  "surface" | "actor" | "conversation" | "spawned" | "async"
+  "surface" | "actor" | "conversation" | "spawned" | "async" | "modelAccount"
 > {
   modelAccount?: ModelAccount;
   surface?: string;
@@ -186,7 +186,10 @@ export interface OrchestratorDeps {
   personas?: Pick<PersonaService, "forTurn" | "startOnDefaultModel" | "adopt" | "summaries">;
   isCurrentSharedScopeMember?: IsCurrentSharedScopeMember;
   currentScopeMembers?: import("../../resolution/scope-membership.ts").CurrentScopeMembers;
-  managedGroups?: Pick<ManagedGroupDirectory, "recognizes" | "members" | "version" | "withVersion" | "slackChannel">;
+  managedGroups?: Pick<
+    ManagedGroupDirectory,
+    "recognizes" | "members" | "membership" | "roster" | "withVersion" | "slackChannel"
+  >;
   environments?: EnvironmentStore;
   layerBrokerFor?: (tool: BrokeredLayerTool) => AwsRoleBroker | undefined;
   brokeredTools?: readonly BrokeredLayerTool[];
