@@ -94,6 +94,7 @@ test("an idle preview retains its gateway endpoint for provider-managed wake", a
     preview: true,
     ownerScopeId: scopeId("personal", "U1"),
     createdBy: "U1",
+    name: "stateless-preview",
     entrypoint: "x",
     snapshotDir: "/unused",
   });
@@ -102,4 +103,7 @@ test("an idle preview retains its gateway endpoint for provider-managed wake", a
   await deployStore.setEndpoint(preview.id, endpoint);
   assert.equal(await deploy.reapIdleApps(60_000, future), 0);
   assert.deepEqual((await deployStore.get(preview.id))?.endpoint, endpoint);
+  const update = { ownerScopeId: preview.ownerScopeId, createdBy: preview.createdBy, name: preview.name, files: [] };
+  assert.equal((await deploy.deployOrUpdate(update)).preview, true);
+  await assert.rejects(deploy.deployOrUpdate({ ...update, preview: false }), /Use separate names/);
 });

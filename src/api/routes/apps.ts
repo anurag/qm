@@ -539,6 +539,10 @@ async function proxyReach(
   if (res.destroyed) return;
   if (reach.status === "not_found") return sendJson(res, 404, { error: "not_found" });
   if (reach.status === "denied") return sendJson(res, 403, { error: "forbidden", message: "not in the app's scope" });
+  if (reach.status === "unavailable") {
+    if (wantsWarmingPage(req, method)) return sendWarmingPage(res);
+    return sendJson(res, 503, { error: "unavailable", message: "preview is temporarily unavailable" });
+  }
   const { host, port } = reach.endpoint;
   const upstreamKey = `${host}:${port}`;
   const shieldedUntil = throttledUpstreams.get(upstreamKey) ?? 0;
@@ -1436,6 +1440,8 @@ async function fetchApp(ctx: ApiCtx): Promise<void> {
     });
   }
   const reach = await app.reachApp(params.id!, viewer);
+  if (reach.status === "unavailable")
+    return sendJson(res, 503, { error: "unavailable", message: "preview is temporarily unavailable" });
   if (reach.status !== "ok") return sendJson(res, 404, { error: "not_found" });
   try {
     const response = await fetchAppResponse(reach, path, maxBytes);

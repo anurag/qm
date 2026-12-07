@@ -27,7 +27,7 @@ import {
   type AppDraft,
   type AppVersion,
 } from "./deploy-store.ts";
-import type { DeployProfile, DeployProvider } from "./deploy-provider.ts";
+import { PreviewUnavailableError, type DeployProfile, type DeployProvider } from "./deploy-provider.ts";
 import type { LeaderLease } from "../persistence/leader-lease.ts";
 import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
 import { createKeyedQueue } from "../util/async.ts";
@@ -68,6 +68,7 @@ export interface DeployInput extends RedeployInput {
 export type Reach =
   | { status: "ok"; id: string; endpoint: DeployEndpoint; preview?: true }
   | { status: "denied" }
+  | { status: "unavailable" }
   | { status: "not_found" };
 
 type PublishedAppWithLiveEdit = PublishedApp & { liveEdit?: LiveEditSaved };
@@ -900,7 +901,12 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
       if (!d || d.status !== "running" || d.endpoint == null) return { status: "not_found" };
       if (!opts.bypassAcl && !(await reachAllowed(d, principalId))) return { status: "denied" };
-      const endpoint = await liveEndpoint(d);
+      const endpoint = await liveEndpoint(d).catch((error: unknown) => {
+        if (!(error instanceof PreviewUnavailableError)) throw error;
+        reportFailure("deploy: preview unavailable", error, d.id);
+        return undefined;
+      });
+      if (endpoint === undefined) return { status: "unavailable" };
       if (!endpoint) return { status: "not_found" };
       await deps.deployStore.touch(d.id, Date.now()).catch((e) => swallow("deploy reach touch", e));
       return { status: "ok", id: d.id, endpoint, ...(d.preview ? { preview: true } : {}) };
@@ -1018,6 +1024,10 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
     async deployOrUpdate(input) {
       const { ownerScopeId, createdBy } = input;
       const caller = { actorId: createdBy, botActor: input.botActor };
+      const assertMode = (existing: PublishedApp): void => {
+        if (input.preview !== undefined && Boolean(existing.preview) !== input.preview)
+          throw new Error("Use separate names for previews and published apps");
+      };
       if (input.embedAncestors !== undefined && !parseEmbedAncestors(input.embedAncestors))
         throw new Error(`embedAncestors must be an ${EMBED_ANCESTORS_HINT}`);
       if (input.thumbnail !== undefined) validateThumbnail(input.thumbnail);
@@ -1033,7 +1043,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         if (!existing) throw new Error(`no app named: ${input.renameFrom}`);
         if (!(await canManage(existing, caller, input.createdInScope)))
           throw new Error(`not authorized to manage app: ${input.renameFrom}`);
-        if (input.preview && !existing.preview) throw new Error("Use separate names for previews and published apps");
+        assertMode(existing);
         const clash = await deps.deployStore.getByName(input.name);
         if (clash && clash.id !== existing.id) throw new Error(`app name taken: ${input.name}`);
         await deps.deployStore.setName(existing.id, input.name);
@@ -1067,7 +1077,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         if (!existing) throw new Error(`no app named: ${input.name}`);
         if (!(await canManage(existing, caller, input.createdInScope)))
           throw new Error(`not authorized to manage app: ${input.name}`);
-        if (input.preview && !existing.preview) throw new Error("Use separate names for previews and published apps");
+        assertMode(existing);
         await applyAppSettings(existing.id);
         await this.rollbackApp(existing.id, input.rollbackTo, {
           actor: createdBy,
@@ -1084,8 +1094,7 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         }
         if (!(await personOrOwningBot(caller, async () => samePerson(existing.createdBy, caller.actorId))))
           throw new Error(`not authorized to manage app: ${input.name}`);
-        if (Boolean(existing.preview) !== Boolean(input.preview))
-          throw new Error("Use separate names for previews and published apps");
+        assertMode(existing);
         const entrypoint = requiredEntrypoint(input.entrypoint, existing);
         await applyAppSettings(existing.id);
         const { liveEdit } = await this.redeploy(existing.id, {

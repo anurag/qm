@@ -8,10 +8,10 @@ import { makeTar } from "../sandbox/tar.ts";
 import { sleep } from "../util/async.ts";
 import { swallow } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
-import type { DeployProvider } from "./deploy-provider.ts";
+import { PreviewUnavailableError, type DeployProvider } from "./deploy-provider.ts";
 import type { DeployEndpoint, PublishedApp } from "./deploy-store.ts";
-import { renderAppEndpoint, type StoredRenderDeploy } from "./render-deploy-provider.ts";
-import { appEnv, appLogs, appReporter, bundleEntries, extractBundle } from "./shared-deploy-provider.ts";
+import { probeRenderApp, renderAppEndpoint, type StoredRenderDeploy } from "./render-deploy-provider.ts";
+import { APP_LOG_PATH, appEnv, appLogs, appReporter, bundleEntries, extractBundle } from "./shared-deploy-provider.ts";
 
 const PORT = 80;
 const ROOT = "/opt/qm-preview";
@@ -37,23 +37,30 @@ export function withRenderPreviews(
   const previewChecks = new Map<string, Promise<DeployEndpoint | null>>();
   const save = (record: StoredRenderDeploy) => store.put(record.deploymentId, record);
 
-  async function ready(address: DeployEndpoint, token: string): Promise<boolean> {
-    const result = await fetch(`https://${address.host}/__qm_ready`, {
-      headers: address.proxyHeaders,
-      redirect: "manual",
-      signal: AbortSignal.timeout(3_000),
-    });
-    await result.body?.cancel();
-    return result.status === 204 && result.headers.get("x-qm-render-app-ready") === readinessNonce(token);
+  async function readinessFailure(address: DeployEndpoint, token: string): Promise<Error | null> {
+    try {
+      const { status, ready } = await probeRenderApp(address, readinessNonce(token));
+      return ready
+        ? null
+        : new Error(
+            status === 204
+              ? "Render preview readiness nonce did not match"
+              : `Render preview readiness returned HTTP ${status}`,
+          );
+    } catch (error) {
+      return new Error("Render preview readiness request failed", { cause: error });
+    }
   }
 
   async function waitReady(address: DeployEndpoint, token: string): Promise<void> {
     const deadline = Date.now() + START_TIMEOUT_MS;
+    let failure: Error | null = null;
     while (Date.now() < deadline) {
-      if (await ready(address, token)) return;
+      failure = await readinessFailure(address, token);
+      if (!failure) return;
       await sleep(250);
     }
-    throw new Error(`Render preview at ${address.host} did not become ready`);
+    throw new Error(`Render preview at ${address.host} did not become ready`, { cause: failure });
   }
 
   function addressOf(url: string, token: string): DeployEndpoint {
@@ -129,14 +136,14 @@ export function withRenderPreviews(
           `echo 1024 > /proc/sys/net/ipv4/ip_unprivileged_port_start`,
           `( ${extractBundle(ARCHIVE, ROOT)} )`,
           `chmod 0600 ${MANIFEST}`,
-          `QM_RENDER_APP_TOKEN=${shq(token)} nohup setsid node -e ${shq(expression)} </dev/null >/tmp/qm-app.log 2>&1 &`,
+          `QM_RENDER_APP_TOKEN=${shq(token)} nohup setsid node -e ${shq(expression)} </dev/null >${shq(APP_LOG_PATH)} 2>&1 &`,
           "echo started",
         ].join("\n");
         const started = await client.runScript(sandbox.id, command, 30);
         if (started.exitCode !== 0) throw new Error(`Render preview could not start: ${started.stderr}`);
         await waitReady(address, token).catch(async (error: unknown) => {
           const logs = await client
-            .runScript(sandbox.id, "tail -c 4000 /tmp/qm-app.log", 5)
+            .runScript(sandbox.id, `tail -c 4000 ${shq(APP_LOG_PATH)}`, 5)
             .catch((logError: unknown) => {
               throw new AggregateError([error, logError], "Render preview startup and log retrieval failed");
             });
@@ -163,7 +170,7 @@ export function withRenderPreviews(
     app: PublishedApp,
     current: NonNullable<ReturnType<typeof previewAddress>>,
   ): Promise<DeployEndpoint | null> {
-    if (await ready(current.address, current.token)) return current.address;
+    if (!(await readinessFailure(current.address, current.token))) return current.address;
     return lock(app, async () => {
       const record = previewAddress(await store.get(app.id));
       if (!record) return null;
@@ -178,8 +185,11 @@ export function withRenderPreviews(
           return record.address;
         }
         if (sandbox.status === "running") {
-          if (!transitioning) return (await ready(record.address, record.token)) ? record.address : null;
-          await waitReady(record.address, record.token);
+          if (transitioning) await waitReady(record.address, record.token);
+          else {
+            const failure = await readinessFailure(record.address, record.token);
+            if (failure) throw failure;
+          }
           return record.address;
         }
         transitioning = true;
@@ -199,7 +209,11 @@ export function withRenderPreviews(
       if (!current) return null;
       const inFlight = previewChecks.get(current.sandboxId);
       if (inFlight) return inFlight;
-      const check = resolvePreview(app, current).finally(() => previewChecks.delete(current.sandboxId));
+      const check = resolvePreview(app, current)
+        .catch((error: unknown) => {
+          throw new PreviewUnavailableError(`Render preview ${current.sandboxId} is unavailable`, { cause: error });
+        })
+        .finally(() => previewChecks.delete(current.sandboxId));
       previewChecks.set(current.sandboxId, check);
       return check;
     },

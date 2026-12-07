@@ -18,7 +18,7 @@ const APP_PROBE_TIMEOUT_SEC = 5;
 const EXITED_MARK = "qm: entrypoint exited";
 const APP_CHECK_CACHE_MS = 15_000;
 const APP_PID_PATH = "/tmp/qm-app.pid";
-const APP_LOG_PATH = "/tmp/qm-app.log";
+export const APP_LOG_PATH = "/tmp/qm-app.log";
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 

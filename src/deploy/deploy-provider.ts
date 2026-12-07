@@ -2,6 +2,8 @@ import type { PublishedApp, DeployEndpoint, AppVersion } from "./deploy-store.ts
 
 export type { DeployEndpoint };
 
+export class PreviewUnavailableError extends Error {}
+
 export interface DeployProfile {
   managedScaleToZero: boolean;
   previews?: true;

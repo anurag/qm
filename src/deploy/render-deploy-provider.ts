@@ -33,6 +33,19 @@ export function renderAppEndpoint(host: string, token: string): DeployEndpoint {
   };
 }
 
+export async function probeRenderApp(address: DeployEndpoint, nonce: string, fetchImpl = fetch) {
+  const response = await fetchImpl(`https://${address.host}:${address.port}/__qm_ready`, {
+    headers: address.proxyHeaders,
+    redirect: "manual",
+    signal: AbortSignal.timeout(3_000),
+  });
+  await response.body?.cancel();
+  return {
+    status: response.status,
+    ready: response.status === 204 && response.headers.get("x-qm-render-app-ready") === nonce,
+  };
+}
+
 interface Service {
   id: string;
   name: string;
@@ -175,16 +188,6 @@ export function createRenderDeployProvider(opts: RenderDeployProviderOptions): D
     return url.hostname;
   }
 
-  async function probe(address: DeployEndpoint): Promise<Response> {
-    const response = await fetchImpl(`https://${address.host}:${address.port}/__qm_ready`, {
-      headers: address.proxyHeaders,
-      redirect: "manual",
-      signal: AbortSignal.timeout(3_000),
-    });
-    await response.body?.cancel();
-    return response;
-  }
-
   async function recent(service: Service, limit: number): Promise<Deploy[]> {
     const page = await api.request<Array<{ deploy: Deploy }>>("GET", `${path(service)}/deploys?limit=${limit}`);
     if (!Array.isArray(page)) throw new Error("Render returned an invalid deploy list");
@@ -277,11 +280,11 @@ export function createRenderDeployProvider(opts: RenderDeployProviderOptions): D
         }
         if (deploy?.status === "live") {
           const address = renderAppEndpoint(hostOf(service), record.token);
-          const response = await probe(address).catch((error: unknown) => {
+          const response = await probeRenderApp(address, readinessNonce, fetchImpl).catch((error: unknown) => {
             probeFailure = error;
             return undefined;
           });
-          const ready = response?.status === 204 && response.headers.get("x-qm-render-app-ready") === readinessNonce;
+          const ready = response?.ready ?? false;
           if (ready && deploy.commit?.id !== runnerCommit) {
             await save({ ...record, pending: undefined });
             throw new Error("The Render app runner was built from a different Git commit");

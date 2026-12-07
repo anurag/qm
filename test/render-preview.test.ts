@@ -31,6 +31,7 @@ test("Render previews reattach after core restart, wake once, and leave regular 
   let published = 0;
   let wakes = 0;
   let nonce = "";
+  let ingressHealthy = true;
   let id = "";
   const provider = () =>
     withRenderPreviews(
@@ -67,7 +68,7 @@ test("Render previews reattach after core restart, wake once, and leave regular 
       },
     );
   t.mock.method(globalThis, "fetch", async () =>
-    fake.sandboxes.get(id)?.status === "running"
+    ingressHealthy && fake.sandboxes.get(id)?.status === "running"
       ? new Response(null, { status: 204, headers: { "x-qm-render-app-ready": nonce } })
       : new Response(null, { status: 503 }),
   );
@@ -85,6 +86,12 @@ test("Render previews reattach after core restart, wake once, and leave regular 
   );
   assert.equal(wakes, 1);
   assert.equal(published, 1);
+  ingressHealthy = false;
+  await assert.rejects(restarted.resolveEndpoint!(preview, version), /is unavailable/);
+  assert.equal(fake.sandboxes.get(id)?.status, "running");
+  assert.deepEqual(fake.terminated, []);
+  ingressHealthy = true;
+  assert.equal((await restarted.resolveEndpoint!(preview, version))?.host, "preview.test");
   await restarted.destroy(preview);
   assert.deepEqual(fake.terminated, [id]);
   assert.equal(await store.get(preview.id), null);
