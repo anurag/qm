@@ -5,6 +5,7 @@ import { errMessage, swallow } from "../util/errors.ts";
 import { redactSecrets } from "../../plugins/chassis/src/redact-secrets.ts";
 import { createSecretValueMasker } from "../security/secret-masking.ts";
 import type { PublishedApp } from "./deploy-store.ts";
+import { normalizeRelPath, readTree } from "./deploy-fs.ts";
 
 const EXIT_APP_SERVER_ERROR = 96;
 const EXIT_APP_EXITED = 98;
@@ -39,6 +40,11 @@ export const STOP_APP = [
   `if [ -n "$old" ]; then kill -TERM "-$old" 2>/dev/null || true; sleep 0.5; kill -KILL "-$old" 2>/dev/null || true; fi`,
   `rm -f ${shq(APP_PID_PATH)}`,
 ].join("; ");
+
+export async function bundleEntries(dir: string): Promise<Array<{ path: string; data: Uint8Array }>> {
+  const files = await readTree(dir, { tolerateMissing: true });
+  return files.map((f) => ({ path: normalizeRelPath(f.path), data: f.data }));
+}
 
 export const extractBundle = (bundle: string, guestDir: string, cleanup = ""): string =>
   `mkdir -p ${shq(guestDir)} && tar -xmf ${shq(bundle)} -C ${shq(guestDir)}; rc=$?; rm -f ${shq(bundle)}; ${cleanup ? `${cleanup}; ` : ""}exit $rc`;
