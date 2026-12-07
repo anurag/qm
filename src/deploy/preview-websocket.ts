@@ -3,6 +3,7 @@ import WebSocket, { WebSocketServer, type RawData } from "ws";
 import type { RelayTarget, UpgradeTarget } from "../../plugins/chassis/src/websocket-relay.ts";
 import { sendJson } from "../api/http.ts";
 import { reportFailure } from "../util/errors.ts";
+import type { ObserveAppIngress } from "./deploy-provider.ts";
 
 const HEARTBEAT_MS = 10_000;
 const protocols = new WeakMap<IncomingMessage, string>();
@@ -52,7 +53,7 @@ export function relayPreviewWebSocket(
   res: ServerResponse,
   client: UpgradeTarget,
   to: RelayTarget,
-  onFailure: (status?: number) => void = () => {},
+  observeIngress?: ObserveAppIngress,
 ): void {
   const headers = Object.fromEntries(
     Object.entries(to.headers).filter(
@@ -79,7 +80,7 @@ export function relayPreviewWebSocket(
   upstream.on("unexpected-response", (_request, response) => {
     rejected = true;
     const status = response.statusCode ?? 502;
-    if (response.headers["x-qm-render-app-response"] !== "1") onFailure(status);
+    observeIngress?.(status, response.headers);
     reportFailure("preview WebSocket rejected", new Error(`Upstream returned HTTP ${status}`), to.hostname);
     response.on("error", (error) => reportFailure("preview WebSocket rejection response", error, to.hostname));
     response.resume();
@@ -88,7 +89,7 @@ export function relayPreviewWebSocket(
   });
   upstream.on("error", (error) => {
     if (opened || rejected || client.socket.destroyed) return;
-    onFailure();
+    observeIngress?.();
     reportFailure("preview WebSocket upstream handshake", error, to.hostname);
     if (!res.destroyed && !res.writableEnded) {
       sendJson(res, 502, { error: "bad_gateway", message: "preview WebSocket unavailable" });
@@ -102,7 +103,7 @@ export function relayPreviewWebSocket(
       let pong = true;
       const closeStale = (error: Error) => {
         reportFailure("preview WebSocket relay", error, to.hostname);
-        onFailure();
+        observeIngress?.();
         browser.close(1012, "Preview reconnect");
         upstream.terminate();
       };

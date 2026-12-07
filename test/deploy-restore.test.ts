@@ -14,9 +14,10 @@ import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
 function agent(failRestore = false) {
   let applies = 0;
   let destroys = 0;
+  const store = createDeployStore(testDeployBackings());
   const deploy = createDeployService({
     ...singleProcessDeps(),
-    deployStore: createDeployStore(testDeployBackings()),
+    deployStore: store,
     provider: {
       profile: { managedScaleToZero: false },
       apply: async () => {
@@ -27,12 +28,13 @@ function agent(failRestore = false) {
       destroy: async () => {
         destroys++;
       },
+      logs: async () => (applies > destroys ? "runtime unavailable" : null),
     },
     auditLog: { record() {}, events: async () => [], tail: async () => [] },
     acl: createAclStore(createPostgresGrantStore(testDatabaseUrl())),
     deployDir: mkdtempSync(join(tmpdir(), "deploy-restore-")),
   });
-  return { deploy, counts: () => ({ applies, destroys }) };
+  return { deploy, store, counts: () => ({ applies, destroys }) };
 }
 
 function persistenceFailureHarness(failMethod: "setVersionImage" | "setEndpoint" | "setStatus" | "setAppliedVersion") {
@@ -109,6 +111,24 @@ test("a failed restore leaves the app archived and unreachable", async () => {
   assert.equal(after.status, "archived");
   assert.equal(after.endpoint, null);
   assert.equal((await deploy.reachApp(d.id, "U1")).status, "not_found");
+});
+
+test("a failed preview restore leaves its startup log available without exposing the app", async () => {
+  const { deploy, store, counts } = agent(true);
+  const app = await store.create({
+    ownerScopeId: scopeId("personal", "U1"),
+    createdBy: "U1",
+    entrypoint: "server.js",
+    snapshotDir: mkdtempSync(join(tmpdir(), "preview-restore-")),
+    preview: true,
+  });
+  await store.setStatus(app.id, "archived");
+  await deploy.restoreApp(app.id);
+  await deploy.archiveApp(app.id);
+  await assert.rejects(() => deploy.restoreApp(app.id), /runtime unavailable/);
+  assert.deepEqual(counts(), { applies: 2, destroys: 1 });
+  assert.equal(await deploy.appLogs(app.id, { tailLines: 20 }), "runtime unavailable");
+  assert.equal((await deploy.reachApp(app.id, "U1")).status, "not_found");
 });
 
 test("restore is idempotent for retries and concurrent callers", async () => {

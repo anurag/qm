@@ -44,7 +44,6 @@ import {
   relayPreviewWebSocket,
 } from "../../deploy/preview-websocket.ts";
 import { appGitParts, isAppGitRoute } from "../../../plugins/chassis/src/app-git.ts";
-import { invalidateRenderPreview } from "../../deploy/render-preview.ts";
 
 function appProxyAgent(port?: number): { agent?: SocksProxyAgent } {
   if (port === undefined) return {};
@@ -591,8 +590,7 @@ async function proxyReach(
       timeoutMs: deps.deployDialTimeoutMs ?? CONFIG_DEFAULTS.deployDialTimeoutMs,
       ...appProxyAgent(reach.endpoint.socksProxyPort),
     };
-    if (reach.preview)
-      relayPreviewWebSocket(req, res, ctx.upgrade, target, (status) => invalidateRenderPreview(host, status));
+    if (reach.preview) relayPreviewWebSocket(req, res, ctx.upgrade, target, reach.observeIngress);
     else relayWebSocket(res, ctx.upgrade, target, "deployment-websocket");
     return;
   }
@@ -646,9 +644,7 @@ async function proxyReach(
     (upRes) => {
       up.setTimeout(0);
       const status = upRes.statusCode ?? 502;
-      const appResponded = upRes.headers["x-qm-render-app-response"] === "1";
-      delete upRes.headers["x-qm-render-app-response"];
-      if (reach.preview && !appResponded && invalidateRenderPreview(host, status)) {
+      if (reach.observeIngress?.(status, upRes.headers)) {
         if (retry() || htmlNav) {
           upRes.resume();
           if (!retrying) sendWarmingPage(res);
@@ -669,8 +665,7 @@ async function proxyReach(
     deps.deployDialTimeoutMs ?? CONFIG_DEFAULTS.deployDialTimeoutMs,
   );
   up.setTimeout(dialMs, () => {
-    if (reach.preview) {
-      invalidateRenderPreview(host);
+    if (reach.observeIngress?.()) {
       reportFailure("preview gateway timeout", new Error(`Upstream did not respond within ${dialMs} ms`), reach.id);
     }
     if (retry()) return up.destroy();
@@ -680,8 +675,7 @@ async function proxyReach(
     up.destroy();
   });
   up.on("error", (error) => {
-    if (reach.preview && !retrying && !res.destroyed && !res.writableEnded) {
-      invalidateRenderPreview(host);
+    if (!retrying && !res.destroyed && !res.writableEnded && reach.observeIngress?.()) {
       reportFailure("preview gateway transport", error, reach.id);
     }
     if (retry()) return;
@@ -760,14 +754,12 @@ function appFetchHttp1(
       async (response) => {
         clearTimeout(timeout);
         const status = response.statusCode ?? 502;
-        if (endpoint.preview && response.headers["x-qm-render-app-response"] !== "1")
-          invalidateRenderPreview(host, status);
-        delete response.headers["x-qm-render-app-response"];
+        endpoint.observeIngress?.(status, response.headers);
         try {
           const collected = await boundedResponseBody(response, maxBytes, deadline - Date.now());
           resolve({ status, headers: response.headers, ...collected });
         } catch (error) {
-          if (endpoint.preview) invalidateRenderPreview(host);
+          endpoint.observeIngress?.();
           reject(error);
         }
       },
@@ -776,7 +768,7 @@ function appFetchHttp1(
     timeout.unref();
     request.on("error", (error) => {
       clearTimeout(timeout);
-      if (endpoint.preview) invalidateRenderPreview(host);
+      endpoint.observeIngress?.();
       reject(error);
     });
     request.end();

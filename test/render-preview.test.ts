@@ -10,7 +10,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import { responseOnSocket } from "../plugins/chassis/src/websocket-relay.ts";
 import { relayPreviewWebSocket } from "../src/deploy/preview-websocket.ts";
 import type { StoredRenderDeploy } from "../src/deploy/render-deploy-provider.ts";
-import { invalidateRenderPreview, withRenderPreviews } from "../src/deploy/render-preview.ts";
+import { observeRenderPreviewIngress, withRenderPreviews } from "../src/deploy/render-preview.ts";
 import { parseTar } from "../src/sandbox/tar.ts";
 import { createFakeRender, fakeApp } from "./support/fake-render.ts";
 import { testAdvisoryLock, testMap } from "./support/test-database.ts";
@@ -88,7 +88,7 @@ test("Render previews reattach after core restart, wake once, and leave regular 
   assert.equal((await provider().apply(production, version)).host, "web-service.test");
   assert.equal((await provider().apply(preview, version)).host, "preview.test");
   fake.sandboxes.get(id)!.status = "suspended";
-  invalidateRenderPreview("preview.test", 503);
+  observeRenderPreviewIngress({ host: "preview.test", port: 443 }, 503);
   const restarted = provider();
   const result = await Promise.all([
     restarted.resolveEndpoint!(preview, version),
@@ -104,7 +104,7 @@ test("Render previews reattach after core restart, wake once, and leave regular 
   for (let i = 0; i < 10; i++) assert.equal((await restarted.resolveEndpoint!(preview, version))?.host, "preview.test");
   assert.equal(probes, afterWake);
   ingressHealthy = false;
-  invalidateRenderPreview("preview.test", 503);
+  observeRenderPreviewIngress({ host: "preview.test", port: 443 }, 503);
   await assert.rejects(restarted.resolveEndpoint!(preview, version), /is unavailable/);
   assert.equal(fake.sandboxes.get(id)?.status, "running");
   assert.deepEqual(fake.terminated, []);

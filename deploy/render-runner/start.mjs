@@ -149,6 +149,7 @@ export async function runRenderApp({
     readinessNonce: manifest.readinessNonce,
     appPort,
     isReady: () => appReady,
+    tagResponses: preview,
   });
   const sockets = new Set();
   server.on("connection", (socket) => {
@@ -267,7 +268,13 @@ export async function runRenderApp({
   }
 }
 
-export function createRenderAppGateway({ token, readinessNonce, appPort = 8081, isReady = () => true }) {
+export function createRenderAppGateway({
+  token,
+  readinessNonce,
+  appPort = 8081,
+  isReady = () => true,
+  tagResponses = false,
+}) {
   const authorized = (req) => {
     const value = req.headers["x-qm-render-app-token"];
     if (typeof value !== "string") return false;
@@ -284,6 +291,7 @@ export function createRenderAppGateway({ token, readinessNonce, appPort = 8081, 
     delete headers["x-qm-render-app-token"];
     return { hostname: "127.0.0.1", port: appPort, method: req.method, path: req.url, headers };
   };
+  const appResponseHeaders = (headers) => (tagResponses ? { ...headers, "x-qm-render-app-response": "1" } : headers);
   const server = createServer(async (req, res) => {
     if (req.url === "/__qm_ready") {
       const ready = isReady();
@@ -301,7 +309,7 @@ export function createRenderAppGateway({ token, readinessNonce, appPort = 8081, 
       return;
     }
     const upstream = request(options(req), (response) => {
-      res.writeHead(response.statusCode ?? 502, { ...response.headers, "x-qm-render-app-response": "1" });
+      res.writeHead(response.statusCode ?? 502, appResponseHeaders(response.headers));
       response.pipe(res);
     });
     upstream.on("error", () => {
@@ -336,11 +344,7 @@ export function createRenderAppGateway({ token, readinessNonce, appPort = 8081, 
       response.on("finish", () => socket.end());
       response.on("error", () => socket.destroy());
       res.on("aborted", () => socket.destroy());
-      response.writeHead(res.statusCode ?? 502, {
-        ...res.headers,
-        "x-qm-render-app-response": "1",
-        connection: "close",
-      });
+      response.writeHead(res.statusCode ?? 502, { ...appResponseHeaders(res.headers), connection: "close" });
       res.pipe(response);
     });
     upstream.on("upgrade", (res, connection, upstreamHead) => {

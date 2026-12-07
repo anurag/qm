@@ -4,6 +4,11 @@ export type { DeployEndpoint };
 
 export class PreviewUnavailableError extends Error {}
 
+export type ObserveAppIngress = (
+  status?: number,
+  headers?: Record<string, string | string[] | number | undefined>,
+) => boolean;
+
 export interface DeployProfile {
   managedScaleToZero: boolean;
   previews?: true;
@@ -25,6 +30,7 @@ export interface DeployProvider {
   destroy(d: PublishedApp): Promise<void>;
   setAlwaysOn?(d: PublishedApp, alwaysOn: boolean): Promise<void>;
   resolveEndpoint?(d: PublishedApp, version: AppVersion, refresh?: boolean): Promise<DeployEndpoint | null>;
+  observeIngress?(endpoint: DeployEndpoint, ...response: Parameters<ObserveAppIngress>): boolean;
   rotationDue?(d: PublishedApp): Promise<boolean>;
   park?(d: PublishedApp): Promise<void>;
   logs?(d: PublishedApp, opts: { tailLines: number }): Promise<string | null>;

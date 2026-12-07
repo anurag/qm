@@ -15,6 +15,7 @@ import { createApp } from "../src/api/app.ts";
 import { createInsecureTestServer } from "../src/api/server.ts";
 import { createDeployStore } from "../src/deploy/deploy-store.ts";
 import { createDeployService } from "../src/deploy/deploy-service.ts";
+import { observeRenderPreviewIngress } from "../src/deploy/render-preview.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
 import { PORTAL_IDENTITY_HEADER } from "../src/auth/portal-identity.ts";
@@ -235,6 +236,7 @@ test("subdomain ingress: portal sign-in admits the owner, denies strangers, boun
         if (deployment.preview && refresh) suspended = false;
         return { host: "127.0.0.1", port: upstreamPort };
       },
+      observeIngress: observeRenderPreviewIngress,
       destroy: async () => {},
     },
     auditLog,

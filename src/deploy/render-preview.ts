@@ -28,11 +28,17 @@ const START_TIMEOUT_MS = 90_000;
 const runner = new URL("../../deploy/render-runner/", import.meta.url);
 const recent = recentAppChecks();
 
-export function invalidateRenderPreview(host: string, status?: number): boolean {
-  if (status !== undefined && status !== 502 && status !== 503 && status !== 504) return false;
+export const observeRenderPreviewIngress: NonNullable<DeployProvider["observeIngress"]> = (
+  { host },
+  status,
+  headers,
+) => {
+  const appResponded = headers?.["x-qm-render-app-response"] === "1";
+  if (headers) delete headers["x-qm-render-app-response"];
+  if (appResponded || (status !== undefined && status !== 502 && status !== 503 && status !== 504)) return false;
   recent.delete(host);
   return true;
-}
+};
 
 function readinessNonce(token: string): string {
   return createHmac("sha256", token).update("qm-preview-readiness").digest("base64url");
@@ -252,12 +258,13 @@ export function withRenderPreviews(
     ...published,
     profile: { ...published.profile, previews: true },
     apply: (app, version) => (app.preview ? applyPreview : published.apply)(app, version),
+    observeIngress: observeRenderPreviewIngress,
     async resolveEndpoint(app, version, refresh) {
       if (!app.preview) return (await published.resolveEndpoint?.(app, version)) ?? null;
       const current = previewAddress(await store.get(app.id));
       if (!current) return null;
       if (!refresh && recent.has(current.address.host)) return current.address;
-      if (refresh) invalidateRenderPreview(current.address.host);
+      if (refresh) recent.delete(current.address.host);
       const inFlight = previewChecks.get(current.sandboxId);
       if (inFlight) return inFlight;
       const check = resolvePreview(app, current)

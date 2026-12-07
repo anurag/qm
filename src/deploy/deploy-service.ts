@@ -27,7 +27,12 @@ import {
   type AppDraft,
   type AppVersion,
 } from "./deploy-store.ts";
-import { PreviewUnavailableError, type DeployProfile, type DeployProvider } from "./deploy-provider.ts";
+import {
+  PreviewUnavailableError,
+  type DeployProfile,
+  type DeployProvider,
+  type ObserveAppIngress,
+} from "./deploy-provider.ts";
 import type { LeaderLease } from "../persistence/leader-lease.ts";
 import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
 import { createKeyedQueue } from "../util/async.ts";
@@ -66,7 +71,7 @@ export interface DeployInput extends RedeployInput {
 }
 
 export type Reach =
-  | { status: "ok"; id: string; endpoint: DeployEndpoint; preview?: true }
+  | { status: "ok"; id: string; endpoint: DeployEndpoint; preview?: true; observeIngress?: ObserveAppIngress }
   | { status: "denied" }
   | { status: "unavailable" }
   | { status: "not_found" };
@@ -678,14 +683,17 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
         if (d.status !== "archived") throw new Error(`app is not archived: ${id}`);
         const version = currentVersionOf(d);
         if (!version) throw new Error(`no such version ${d.currentVersion}`);
+        let applied = false;
         try {
           const placed = (await liveEdits.runningVersion(d)) ?? version;
           const endpoint = await applyVersion(id, placed);
+          applied = true;
           await markVersionRunning(id, version.version, endpoint, placed.commit);
         } catch (error) {
-          await deps.provider
-            .destroy(d)
-            .catch((cleanupError) => swallow("deploy restore runtime cleanup", cleanupError));
+          if (!d.preview || applied)
+            await deps.provider
+              .destroy(d)
+              .catch((cleanupError) => swallow("deploy restore runtime cleanup", cleanupError));
           await deps.deployStore
             .setStatus(id, "archived")
             .catch((cleanupError) => swallow("deploy restore status cleanup", cleanupError));
@@ -911,13 +919,20 @@ export function createDeployService(deps: DeployServiceDeps): DeployService {
       if (endpoint === undefined) return { status: "unavailable" };
       if (!endpoint) return { status: "not_found" };
       await deps.deployStore.touch(d.id, Date.now()).catch((e) => swallow("deploy reach touch", e));
-      return { status: "ok", id: d.id, endpoint, ...(d.preview ? { preview: true } : {}) };
+      return {
+        status: "ok",
+        id: d.id,
+        endpoint,
+        ...(d.preview
+          ? { preview: true, observeIngress: deps.provider.observeIngress?.bind(deps.provider, endpoint) }
+          : {}),
+      };
     },
 
     async appLogs(idOrName, opts): Promise<string | null> {
       if (!deps.provider.logs) return null;
       const d = (await deps.deployStore.get(idOrName)) ?? (await deps.deployStore.getByName(idOrName));
-      if (!d || (d.status !== "running" && !(d.preview && d.status === "stopped"))) return null;
+      if (!d || (d.status !== "running" && !d.preview)) return null;
       return deps.provider.logs(d, opts);
     },
 
