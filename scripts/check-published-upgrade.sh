@@ -8,16 +8,21 @@ cd "$root"
 
 base=${1:-${QM_UPGRADE_FROM:-}}
 if [ -z "$base" ]; then
-  git fetch --quiet --force origin 'refs/tags/v*:refs/tags/v*'
-  base=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -1)
+  release_repo=https://github.com/yc-software/qm.git
+  tags=$(git ls-remote --refs --tags "$release_repo" 'refs/tags/v[0-9]*.[0-9]*.[0-9]*')
+  base=$(printf '%s\n' "$tags" | cut -d / -f3- | sort -V | tail -1)
+  [ -n "$base" ] || { echo "no published release tag found at $release_repo" >&2; exit 1; }
+  git fetch --quiet --no-tags --depth 1 "$release_repo" "refs/tags/$base"
+  release_ref=FETCH_HEAD
+else
+  release_ref="refs/tags/$base"
+  git rev-parse --verify --quiet "$release_ref" >/dev/null || git fetch --quiet --depth 1 origin "$release_ref:$release_ref"
 fi
-[ -n "$base" ] || { echo "no published release tag found" >&2; exit 1; }
 
 worktree=$(mktemp -d)
 cleanup() { git worktree remove --force "$worktree" >/dev/null 2>&1 || rm -rf "$worktree"; }
 trap cleanup EXIT
-git rev-parse --verify --quiet "refs/tags/$base" >/dev/null || git fetch --quiet --depth 1 origin "refs/tags/$base:refs/tags/$base"
-git worktree add --quiet --detach "$worktree" "$base"
+git worktree add --quiet --detach "$worktree" "$release_ref"
 
 secret() { node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("base64url"))'; }
 secrets=()
