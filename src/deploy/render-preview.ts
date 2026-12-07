@@ -198,7 +198,7 @@ export function withRenderPreviews(
         if (started.exitCode !== 0) throw execFailure("Render preview launch", { ...started, code: started.exitCode });
         await waitReady(address, token);
       } catch (error) {
-        const detail = `Render preview did not start. If created, ${APP_LOG_PATH} remains in sandbox ${sandbox.id} until the sandbox terminates. The app logs action can show up to its last 2,000 lines, and a Render workspace operator can download the complete file.`;
+        const detail = `Render preview did not start. If created, ${APP_LOG_PATH} remains in sandbox ${sandbox.id} until the sandbox terminates. GET /v1/apps/${app.id}/logs can show up to its last 2,000 lines, and a Render workspace operator can download the complete file.`;
         const logs = await client
           .execCommand(sandbox.id, `tail -c 4000 ${shq(APP_LOG_PATH)}`)
           .catch((logError: unknown) => {

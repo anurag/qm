@@ -512,7 +512,7 @@ const FAMILIES: AgentApiFamily[] = [
         method: "GET",
         path: "/v1/apps/:id/logs",
         summary:
-          "recent runtime output (entrypoint stdout+stderr) of a running app you can reach — query tailLines (default 200, max 2000); returns {logs} (null when the provider keeps none)",
+          "recent entrypoint output from an app or a failed preview launch you can reach — query tailLines (default 200, max 2000); returns {logs} (null when unavailable)",
       },
       {
         method: "GET",
